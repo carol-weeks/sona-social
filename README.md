@@ -1,4 +1,4 @@
-# Sona Social and Sona Messages
+# Talking With Sona and Sona Messages
 
 A social network and a messaging app for Sona, made for screen readers
 first. People share posts with friends, react and comment, join groups,
@@ -11,10 +11,10 @@ There are three parts:
   meant to run on Sona's website, sonalinux.com, so all Sona users can
   find each other. Until it is put there, it runs on your own computer.
 - **The web page.** Works in any browser, also on phones.
-- **Two desktop apps** for Linux (GTK3): **Sona Social** and
+- **Two desktop apps** for Linux (GTK3): **Talking With Sona** and
   **Sona Messages**. They use the same account.
 
-## Sona Social
+## Talking With Sona
 
 - **News feed:** your posts and your friends' posts, and posts in your
   groups, newest first. Write a post and choose who can see it: friends
@@ -65,7 +65,7 @@ There are three parts:
   - **Make a game:** your own trivia quiz, or a "Which one are you?"
     test where each answer leads to a result. It is posted on your news
     feed so friends can play it. Every game can share your result.
-  All questions, words and stories are original to Sona Social.
+  All questions, words and stories are original to Talking With Sona.
 - **Create** has one list of everything you can make: a post, a song, a
   reel, a group, a page, a game, or your profile.
 - **Reports:** report a post, comment, message or person. The first
@@ -77,7 +77,7 @@ There are three parts:
 - Chats with one person, and group chats with a name.
 - New messages arrive at once. They are spoken through speech-dispatcher
   and have a sound, so you hear them even while the screen reader is
-  reading something else. Both can be turned off in Sona Social, My
+  reading something else. Both can be turned off in Talking With Sona, My
   profile.
 - **F6** moves between the conversations, the messages and the box to
   write in. **Enter** sends.
@@ -133,10 +133,10 @@ through the API. `nix-build` runs it too.
 
 ## License
 
-Sona Social
+Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3).
 
-Sona Social is free software under the GNU Affero General Public
+Talking With Sona is free software under the GNU Affero General Public
 License, version 3 (AGPL-3.0). See the LICENSE file. Because it is
 AGPL, anyone who runs a changed copy of the server for others must
 offer them its source code.

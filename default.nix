@@ -1,11 +1,11 @@
-# Sona Social: the server, the web page, and the Sona Social and Sona
+# Talking With Sona: the server, the web page, and the Talking With Sona and Sona
 # Messages desktop apps.
 # Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
 { pkgs ? import <nixpkgs> {} }:
 let py = pkgs.python3.withPackages (p: [ p.pygobject3 ]);
 in pkgs.stdenv.mkDerivation {
   pname = "sona-social";
-  version = "1.2.0";
+  version = "1.2.1";
   src = pkgs.lib.cleanSource ./.;
   nativeBuildInputs = [ pkgs.wrapGAppsHook3 pkgs.gobject-introspection ];
   # GStreamer plays songs and the sound of reels in the desktop app.
@@ -46,7 +46,7 @@ in pkgs.stdenv.mkDerivation {
     done
   '';
   meta = {
-    description = "Sona Social and Sona Messages, made for screen readers";
+    description = "Talking With Sona and Sona Messages, made for screen readers";
     license = pkgs.lib.licenses.agpl3Plus;
     mainProgram = "sona-social";
   };

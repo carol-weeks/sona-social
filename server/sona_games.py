@@ -1,8 +1,8 @@
-"""Sona Social games: trivia, word games, name tests, simulators and more,
+"""Talking With Sona games: trivia, word games, name tests, simulators and more,
 and games that people make themselves (trivia quizzes and "Which one are
 you?" tests).
 
-Sona Social
+Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 
@@ -14,7 +14,7 @@ only by a sound or a colour.
 A game has start(rng, name) -> state, and answer(state, value, rng),
 which changes the state. view(state) says what to show: the text, the
 choices, whether a typed answer is wanted, and whether it is over.
-All questions, words and stories here are original to Sona Social.
+All questions, words and stories here are original to Talking With Sona.
 """
 import random
 

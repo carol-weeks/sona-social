@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Sona Social desktop app: news feed, friends, groups, notifications and
+"""Talking With Sona desktop app: news feed, friends, groups, notifications and
 your profile, made for screen readers.
 
-Sona Social
+Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 
@@ -21,7 +21,7 @@ import sona_social_client as sc  # noqa: E402
 import sona_social_games as games  # noqa: E402
 from sona_social_client import GLib, Gtk  # noqa: E402
 
-APP = "Sona Social"
+APP = "Talking With Sona"
 
 
 def post_text(p, with_author=True):
@@ -485,7 +485,7 @@ class MainWindow(Gtk.Window):
 
     def welcome(self):
         self.book.set_current_page(self.book.page_num(self.profile_page))
-        self.status("Welcome to Sona Social! Create your profile here: your "
+        self.status("Welcome to Talking With Sona! Create your profile here: your "
                     "picture, birthday, likes and more. All of it is "
                     "optional, and you can skip it.")
         self.p_name.grab_focus()
@@ -1239,7 +1239,7 @@ class MainWindow(Gtk.Window):
         elif link.startswith("#/profile/"):
             ProfileDialog(self, link.split("/")[2]).run_dialog()
         elif link == "#/admin":
-            self.status("Open Sona Social in a web browser to handle reports.")
+            self.status("Open Talking With Sona in a web browser to handle reports.")
 
     # ----- profile and settings -----
     def build_profile(self):
@@ -1424,7 +1424,7 @@ class MainWindow(Gtk.Window):
         self.client.save()
 
     def on_sign_out(self):
-        if not sc.ask(self, "Sign out of Sona Social?",
+        if not sc.ask(self, "Sign out of Talking With Sona?",
                       "Sona Messages is signed out too."):
             return
         self.client.sign_out()
@@ -1474,7 +1474,7 @@ class ProfileDialog(Gtk.Dialog):
 
 def main():
     if "--version" in sys.argv:
-        print("Sona Social 1.2.0")
+        print("Talking With Sona 1.2.1")
         return
     client = sc.Client()
     while True:

@@ -1,4 +1,4 @@
-// Sona Social web page: news feed, friends, groups, notifications and
+// Talking With Sona web page: news feed, friends, groups, notifications and
 // Sona Messages, in one page made for screen readers.
 // Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
 "use strict";
@@ -57,7 +57,7 @@ async function api(method, path, body) {
   }
   let res;
   try { res = await fetch("/api/" + path, opts); }
-  catch (e) { throw new Error("Sona Social cannot be reached. Check the internet connection."); }
+  catch (e) { throw new Error("Talking With Sona cannot be reached. Check the internet connection."); }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.token && !path.startsWith("login")) {
     signedOut();
@@ -69,7 +69,7 @@ async function api(method, path, body) {
 
 // Show a page: a heading that gets focus, so the screen reader starts there.
 function page(title, ...content) {
-  document.title = `${title} - Sona Social`;
+  document.title = `${title} - Talking With Sona`;
   const m = main();
   m.replaceChildren(el("h1", { tabindex: "-1", id: "page-title", text: title }), ...content);
   document.getElementById("page-title").focus();
@@ -132,10 +132,10 @@ function viewSignin() {
         username: join.querySelector("#su-user").value,
         password: join.querySelector("#su-pass").value });
       await signedIn(r, "#/profile-edit/welcome");
-      announce("Your account is ready. Welcome to Sona Social.");
+      announce("Your account is ready. Welcome to Talking With Sona.");
     }, join.querySelector("button"));
   });
-  page("Welcome to Sona Social",
+  page("Welcome to Talking With Sona",
     el("p", { text: "Share news with friends, join groups, and send messages. Made for screen readers." }),
     signin, join);
 }
@@ -364,7 +364,7 @@ async function uploadFile(file, type) {
   try {
     res = await fetch(`/api/media?type=${type}&ext=${encodeURIComponent(ext)}`, {
       method: "POST", body: file, headers: { Authorization: "Bearer " + state.token } });
-  } catch (e) { throw new Error("The upload did not reach Sona Social."); }
+  } catch (e) { throw new Error("The upload did not reach Talking With Sona."); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "The upload did not work.");
   return data.media;
