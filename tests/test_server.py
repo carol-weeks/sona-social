@@ -254,6 +254,100 @@ def main():
         raise AssertionError("deleted reel still served")
     except urllib.error.HTTPError as e:
         assert e.code == 404
+    # creating a profile, with a picture
+    png = b"\x89PNG\r\n\x1a\n" + bytes(200)
+    code, pic = upload("image", "png", png)
+    call("PUT", "/api/me", {"name": "Carol W", "photo": pic["media"]}, ta,
+         expect=400)                                   # needs a description
+    me = call("PUT", "/api/me", {"name": "Carol W", "photo": pic["media"],
+                                 "photo_alt": "Carol smiling in a garden",
+                                 "work": "Sona", "school": "Night school",
+                                 "birthday": "04-15", "interests": "Music",
+                                 "website": "example.org"}, ta)
+    assert me["profile_done"] and me["birthday_words"] == "April 15"
+    assert me["website"] == "https://example.org" and me["photo"]
+    call("PUT", "/api/me", {"name": "Carol W", "birthday": "13-40"}, ta,
+         expect=400)
+    prof = call("GET", "/api/users/carol", token=tb)["user"]
+    assert prof["photo_alt"] == "Carol smiling in a garden"
+    assert prof["work"] == "Sona"
+    # pages
+    pg = call("POST", "/api/pages", {"name": "Sona Bakers",
+                                     "category": "Club or group of friends",
+                                     "about": "We bake."}, ta)
+    call("POST", "/api/pages", {"name": "X", "category": "Nope"}, ta,
+         expect=400)
+    call("POST", "/api/posts", {"text": "Not mine", "page": pg["id"]}, tb,
+         expect=403)
+    pp = call("POST", "/api/posts", {"text": "Bread day!",
+                                     "page": pg["id"]}, ta)
+    assert pp["page"]["name"] == "Sona Bakers" and pp["visibility"] == "public"
+    assert pp["id"] not in [p["id"] for p in call("GET", "/api/feed",
+                                                  token=td)["posts"]]
+    f = call("POST", f"/api/pages/{pg['id']}/follow", token=td)
+    assert f["following"] and f["followers"] == 2
+    assert pp["id"] in [p["id"] for p in call("GET", "/api/feed",
+                                              token=td)["posts"]]
+    page = call("GET", f"/api/pages/{pg['id']}", token=td)
+    assert page["posts"][0]["text"] == "Bread day!"
+    call("PUT", f"/api/pages/{pg['id']}", {"about": "x"}, td, expect=403)
+    # built-in games: play trivia to the end, get a best score, share it
+    games = call("GET", "/api/games", token=tb)
+    keys = [g["key"] for c in games["categories"] for g in c["games"]]
+    assert "trivia-animals" in keys and "lemonade" in keys and "farm" in keys
+    v = call("POST", "/api/games/play", {"key": "trivia-animals"}, tb)
+    while not v["done"]:
+        v = call("POST", f"/api/games/session/{v['session']}",
+                 {"answer": v["choices"][0]["value"]}, tb)
+    assert v["total"] == 10 and v["best"].startswith("Your best")
+    shared = call("POST", f"/api/games/session/{v['session']}/share", {}, tb)
+    assert shared["game"] == "trivia-animals" and "Animal Trivia" in shared["text"]
+    v = call("POST", "/api/games/play", {"key": "superhero"}, tb)
+    v = call("POST", f"/api/games/session/{v['session']}", {"answer": "Josh"},
+             tb)
+    v = call("POST", f"/api/games/session/{v['session']}", {"answer": "2"},
+             tb)
+    assert v["done"] and "The Jolly Spark" in v["text"], v["text"]
+    call("POST", "/api/games/play", {"key": "nope"}, tb, expect=404)
+    call("POST", "/api/games/session/nope", {"answer": "1"}, tb, expect=404)
+    # games people make
+    call("POST", "/api/games", {"kind": "trivia", "title": "Bad",
+                                "data": {"questions": [{"q": "Q?",
+                                         "choices": ["a"], "answer": 0}]}},
+         ta, expect=400)
+    made = call("POST", "/api/games", {
+        "kind": "trivia", "title": "Carol's Quiz", "visibility": "friends",
+        "data": {"questions": [{"q": "Carol's favorite color?",
+                                "choices": ["Purple", "Green"], "answer": 0}]}},
+        ta)
+    v = call("POST", "/api/games/play", {"key": made["key"]}, tb)
+    assert v["title"] == "Carol's Quiz" and len(v["choices"]) == 2
+    right = [c["value"] for c in v["choices"] if c["label"] == "Purple"][0]
+    v = call("POST", f"/api/games/session/{v['session']}", {"answer": right},
+             tb)
+    assert v["done"] and v["score"] == 1
+    call("POST", "/api/games/play", {"key": made["key"]}, td, expect=404)
+    pt = call("POST", "/api/games", {
+        "kind": "personality", "title": "Which Dessert Are You?",
+        "visibility": "public", "data": {
+            "results": [{"name": "Pie", "about": "Warm."},
+                        {"name": "Ice cream", "about": "Cool."}],
+            "questions": [{"q": "Pick one", "choices": [
+                {"text": "Sun", "result": 1}, {"text": "Fire",
+                                               "result": 0}]}]}}, ta)
+    v = call("POST", "/api/games/play", {"key": pt["key"]}, td)
+    v = call("POST", f"/api/games/session/{v['session']}", {"answer": "0"},
+             td)
+    assert v["done"] and v["text"].startswith("You are Ice cream"), v
+    made_list = call("GET", "/api/games", token=tb)["made"]
+    assert {m["title"] for m in made_list} == {"Carol's Quiz",
+                                               "Which Dessert Are You?"}
+    feed = call("GET", "/api/feed", token=tb)["posts"]
+    assert any(p["game"] == made["key"] for p in feed)
+    call("DELETE", f"/api/games/{made['key']}", token=tb, expect=403)
+    call("DELETE", f"/api/games/{made['key']}", token=ta)
+    assert not any(p["game"] == made["key"] for p in call(
+        "GET", "/api/feed", token=tb)["posts"])
     # web page and safety headers
     with urllib.request.urlopen(BASE + "/") as r:
         assert b"Sona Social" in r.read()

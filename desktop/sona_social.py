@@ -18,6 +18,7 @@ for _lib in (os.path.join(HERE, "..", "lib", "sona-social"), HERE):
         sys.path.insert(0, _lib)
         break
 import sona_social_client as sc  # noqa: E402
+import sona_social_games as games  # noqa: E402
 from sona_social_client import GLib, Gtk  # noqa: E402
 
 APP = "Sona Social"
@@ -36,9 +37,12 @@ def post_text(p, with_author=True):
     n = p["comment_count"]
     what = {"music": " shared a song", "reel": " shared a reel"}.get(
         p.get("kind"), " shared a post" if p.get("shared") else "")
-    head = f"{p['author']['name']}{what}{where}: " if with_author else ""
+    who = f"{p['page']['name']} (page)" if p.get("page") else p["author"]["name"]
+    head = f"{who}{what}{where}: " if with_author else ""
     body = sc.sentence(p["text"]) + " " if p["text"] else ""
-    return (f"{head}{body}{media_text(p)}{shared_text(p.get('shared'))}"
+    game = "It has a game: choose Open link, video or game. " \
+        if p.get("game") else ""
+    return (f"{head}{body}{media_text(p)}{shared_text(p.get('shared'))}{game}"
             f"{sc.ago(p['created'])}{vis}. {react}{mine}. "
             f"{n} comment{'s' if n != 1 else ''}.")
 
@@ -78,9 +82,10 @@ class PostsPanel(Gtk.Box):
     group and a profile."""
 
     def __init__(self, win, source, composer=None, group=None,
-                 empty="Nothing here yet."):
+                 empty="Nothing here yet.", page=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.win = win
+        self.page = page
         self.source = source        # API path that returns {"posts": [...]}
         self.group = group
         self.posts = []
@@ -91,7 +96,7 @@ class PostsPanel(Gtk.Box):
             self.compose.get_accessible().set_name(composer)
             sc.labelled(self, composer, self.compose)
             row = Gtk.Box(spacing=6)
-            if group is None:
+            if group is None and page is None:
                 self.visibility = Gtk.ComboBoxText()
                 self.visibility.append("friends", "Friends can see it")
                 self.visibility.append("public", "Everyone can see it")
@@ -132,10 +137,11 @@ class PostsPanel(Gtk.Box):
                                      "reel in the chosen post"),
                   sc.mnemonic_button("Stop pla_ying", lambda:
                                      self.win.player.stop()),
-                  sc.mnemonic_button("Open link or _video", self.on_open,
+                  sc.mnemonic_button("Open link, _video or game",
+                                     self.on_open,
                                      "Open a song's link in the web "
-                                     "browser, or a reel in the video "
-                                     "player"),
+                                     "browser, a reel in the video player, "
+                                     "or play a game from the post"),
                   sc.mnemonic_button("_Refresh", self.refresh),
                   sc.mnemonic_button("Older p_osts", self.on_older),
                   sc.mnemonic_button("Rep_ort", self.on_report),
@@ -187,7 +193,9 @@ class PostsPanel(Gtk.Box):
             self.compose.grab_focus()
             return
         body = {"text": text}
-        if self.group is None:
+        if self.page is not None:
+            body["page"] = self.page
+        elif self.group is None:
             body["visibility"] = self.visibility.get_active_id()
         else:
             body["group"] = self.group
@@ -305,6 +313,9 @@ class PostsPanel(Gtk.Box):
     def on_open(self):
         p = self.chosen()
         if not p:
+            return
+        if p.get("game"):
+            games.GameDialog(self.win, p["game"]).start()
             return
         orig = p.get("shared") if p.get("shared") and \
             not p["shared"].get("missing") else None
@@ -454,16 +465,31 @@ class MainWindow(Gtk.Window):
             "_Upload a reel", lambda: self.go_create("reel")), False,
             False, 0)
         self.add_tab(self.reels, "R_eels", self.reels.refresh)
-        self.add_tab(self.build_groups(), "_Groups", self.load_groups)
+        self.add_tab(self.build_groups(), "Gro_ups", self.load_groups)
+        self.add_tab(self.build_pages(), "Page_s", self.load_pages)
+        self.games = games.GamesPanel(self)
+        self.add_tab(self.games, "_Games", self.games.refresh)
         self.add_tab(self.build_notes(), "No_tifications", self.load_notes)
         self.add_tab(self.build_profile(), "My _profile", self.load_profile)
         self.book.connect("switch-page", self.on_tab)
+        self.profile_page = self.book.get_nth_page(self.book.get_n_pages() - 1)
 
         self.live = sc.Live(client, self.on_news)
         self.live.start()
         self.show_all()
         self.feed.refresh(announce=False)
         self.load_counts()
+        if client.settings.pop("new_account", False):
+            client.save()
+            GLib.idle_add(self.welcome)
+
+    def welcome(self):
+        self.book.set_current_page(self.book.page_num(self.profile_page))
+        self.status("Welcome to Sona Social! Create your profile here: your "
+                    "picture, birthday, likes and more. All of it is "
+                    "optional, and you can skip it.")
+        self.p_name.grab_focus()
+        return False
 
     def add_tab(self, page, title, loader):
         page.set_border_width(8)
@@ -520,7 +546,8 @@ class MainWindow(Gtk.Window):
                 return
             n = len(out["incoming"])
             self.friends_page.tab_label.set_text_with_mnemonic(
-                "_Friends" + (f" ({n} requests)" if n else ""))
+                "_Friends" + (f" ({n} request{'s' if n != 1 else ''})"
+                              if n else ""))
         self.client.run("GET", "friends", None, friends)
 
         def nudges(out, err):
@@ -603,6 +630,17 @@ class MainWindow(Gtk.Window):
         box.pack_start(self.c_note, False, False, 0)
         self.c_go = sc.mnemonic_button("S_hare it", self.c_submit)
         box.pack_start(self.c_go, False, False, 0)
+        more = Gtk.Label(label="More to create:", xalign=0)
+        box.pack_start(more, False, False, 0)
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                           max_children_per_line=4)
+        for text, fn in (("Start a _group", self.create_group),
+                         ("Make a pa_ge", self.create_page),
+                         ("Make a ga_me", lambda: self.games.on_make()),
+                         ("Create my _profile", lambda: self.book.set_current_page(
+                             self.book.page_num(self.profile_page)))):
+            flow.add(sc.mnemonic_button(text, fn))
+        box.pack_start(flow, False, False, 0)
         GLib.idle_add(lambda: self.c_update() and False)
         return box
 
@@ -705,6 +743,136 @@ class MainWindow(Gtk.Window):
                                else "video", uploaded)
         else:
             self.client.run("POST", "posts", body, posted)
+
+    def create_group(self):
+        self.book.set_current_page(self.book.page_num(self.groups_page))
+        self.on_new_group()
+
+    def create_page(self):
+        self.book.set_current_page(self.book.page_num(self.pages_page))
+        self.on_new_page()
+
+    # ----- pages -----
+    def build_pages(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.pages_page = box
+        intro = Gtk.Label(label="A page is for a club, a business, a band or "
+                                "a cause. Follow a page to see its posts in "
+                                "your news feed.", xalign=0)
+        intro.set_line_wrap(True)
+        box.pack_start(intro, False, False, 0)
+        lab = Gtk.Label(label="Pages to _follow", use_underline=True, xalign=0)
+        self.pages, scroll = sc.make_list("Pages", "No pages yet. Make the "
+                                                   "first one.")
+        lab.set_mnemonic_widget(self.pages)
+        self.pages.connect("row-activated", lambda *_: self.on_open_page())
+        box.pack_start(lab, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        row = Gtk.Box(spacing=6)
+        for w in (sc.mnemonic_button("_Open page", self.on_open_page),
+                  sc.mnemonic_button("Follo_w or unfollow", self.on_follow),
+                  sc.mnemonic_button("_Make a page", self.on_new_page),
+                  sc.mnemonic_button("_Delete my page", self.on_delete_page)):
+            row.pack_start(w, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        return box
+
+    def load_pages(self):
+        keep = (sc.selected(self.pages) or {}).get("id")
+
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            self.page_categories = out["categories"]
+            sc.fill(self.pages, [(
+                f"{p['name']}, {p['category']}, {p['followers']} follower"
+                f"{'s' if p['followers'] != 1 else ''}"
+                f"{', your page' if p['is_owner'] else ', you follow it' if p['following'] else ''}"
+                f"{'. ' + p['about'] if p['about'] else ''}",
+                dict(p, _key=p["id"])) for p in out["pages"]], keep)
+        self.client.run("GET", "pages", None, done)
+
+    def on_follow(self):
+        p = sc.selected(self.pages)
+        if not p or p["is_owner"]:
+            return
+        act = "unfollow" if p["following"] else "follow"
+        self.client.run("POST", f"pages/{p['id']}/{act}", None,
+                        lambda o, e: (self.status(str(e) if e else (
+                            f"You stopped following {p['name']}." if
+                            p["following"] else f"You follow {p['name']}. "
+                            "Its posts show in your news feed.")),
+                            self.load_pages()))
+
+    def on_open_page(self):
+        p = sc.selected(self.pages)
+        if not p:
+            return
+        d = Gtk.Dialog(title=p["name"], transient_for=self, modal=True)
+        d.set_default_size(700, 600)
+        d.add_button("_Close", Gtk.ResponseType.CLOSE)
+        about = Gtk.Label(label=f"{p['name']}. {p['category']}. "
+                                f"{p['followers']} followers. Made by "
+                                f"{p['owner']['name']}. {p['about']}",
+                          xalign=0, selectable=True)
+        about.set_line_wrap(True)
+        panel = PostsPanel(self, f"pages/{p['id']}",
+                           f"_Post as {p['name']}" if p["is_owner"] else None,
+                           page=p["id"] if p["is_owner"] else None,
+                           empty="No posts on this page yet.")
+        panel.set_border_width(8)
+        d.get_content_area().pack_start(about, False, False, 0)
+        d.get_content_area().pack_start(panel, True, True, 0)
+        d.show_all()
+        panel.refresh(announce=False)
+        d.run()
+        d.destroy()
+
+    def on_new_page(self):
+        cats = getattr(self, "page_categories", None)
+        if not cats:
+            try:
+                cats = self.client.call("GET", "pages")["categories"]
+            except sc.ApiError as e:
+                self.status(str(e))
+                return
+        d = Gtk.Dialog(title="Make a page", transient_for=self, modal=True)
+        d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("_Make the page", Gtk.ResponseType.OK)
+        area = d.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        name = sc.labelled(area, "Page _name", Gtk.Entry(max_length=60))
+        cat = Gtk.ComboBoxText()
+        for c in cats:
+            cat.append(c, c)
+        cat.set_active(0)
+        sc.labelled(area, "What _kind of page is it?", cat)
+        about = sc.labelled(area, "What is it _about? (optional)",
+                            Gtk.Entry(max_length=500))
+        d.show_all()
+        name.grab_focus()
+        resp = d.run()
+        body = {"name": name.get_text(), "category": cat.get_active_id(),
+                "about": about.get_text()}
+        d.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        self.client.run("POST", "pages", body, lambda o, e: (
+            self.status(str(e) if e else f"Your page {o['name']} is ready."),
+            self.load_pages()))
+
+    def on_delete_page(self):
+        p = sc.selected(self.pages)
+        if not p or not p["is_owner"]:
+            self.status("Choose a page you made.")
+            return
+        if sc.ask(self, f"Delete the page {p['name']}?", "Its posts are "
+                  "deleted too."):
+            self.client.run("DELETE", f"pages/{p['id']}", None, lambda o, e: (
+                self.status(str(e) if e else "The page was deleted."),
+                self.load_pages()))
 
     # ----- pokes, kisses and hugs -----
     NUDGES = (("poke", "P_oke"), ("kiss", "_Blow a kiss"), ("hug", "Send a _hug"))
@@ -963,6 +1131,7 @@ class MainWindow(Gtk.Window):
     # ----- groups -----
     def build_groups(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.groups_page = box
         lab = Gtk.Label(label="_Groups", use_underline=True, xalign=0)
         self.groups, scroll = sc.make_list("Groups", "No groups yet. Start "
                                                      "the first one.")
@@ -1075,9 +1244,51 @@ class MainWindow(Gtk.Window):
     # ----- profile and settings -----
     def build_profile(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(4)
+        intro = Gtk.Label(label="Create your profile. Everything is optional "
+                                "except your name.", xalign=0)
+        intro.set_line_wrap(True)
+        box.pack_start(intro, False, False, 0)
+        self.p_photo = ""          # the picture on the server
+        self.p_photo_file = None   # a new picture chosen here
+        self.p_photo_label = Gtk.Label(label="No picture.", xalign=0)
+        self.p_photo_label.set_line_wrap(True)
+        box.pack_start(self.p_photo_label, False, False, 0)
+        row = Gtk.Box(spacing=6)
+        row.pack_start(sc.mnemonic_button("Choose a pi_cture",
+                                          self.on_choose_photo), False,
+                       False, 0)
+        row.pack_start(sc.mnemonic_button("Remove my picture",
+                                          self.on_remove_photo), False,
+                       False, 0)
+        box.pack_start(row, False, False, 0)
+        self.p_alt = sc.labelled(box, "_Describe your picture, for people "
+                                      "who cannot see it",
+                                 Gtk.Entry(max_length=300))
         self.p_name = sc.labelled(box, "_Name", Gtk.Entry(max_length=60))
         self.p_town = sc.labelled(box, "_Where you live (optional)",
                                   Gtk.Entry(max_length=60))
+        self.p_work = sc.labelled(box, "Where you wor_k (optional)",
+                                  Gtk.Entry(max_length=120))
+        self.p_school = sc.labelled(box, "Where you went to sc_hool "
+                                         "(optional)",
+                                    Gtk.Entry(max_length=120))
+        self.p_month = Gtk.ComboBoxText()
+        self.p_month.append("", "Not shown")
+        for i, m in enumerate(("January", "February", "March", "April", "May",
+                               "June", "July", "August", "September",
+                               "October", "November", "December"), 1):
+            self.p_month.append(f"{i:02d}", m)
+        self.p_day = Gtk.ComboBoxText()
+        self.p_day.append("", "Not shown")
+        for d in range(1, 32):
+            self.p_day.append(f"{d:02d}", str(d))
+        sc.labelled(box, "_Birthday month (optional)", self.p_month)
+        sc.labelled(box, "Birthday da_y", self.p_day)
+        self.p_likes = sc.labelled(box, "Things you _like (optional)",
+                                   Gtk.Entry(max_length=500))
+        self.p_site = sc.labelled(box, "Your _website (optional)",
+                                  Gtk.Entry(max_length=300))
         self.p_bio = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.p_bio.set_size_request(-1, 80)
         self.p_bio.set_accepts_tab(False)
@@ -1107,7 +1318,39 @@ class MainWindow(Gtk.Window):
                                           sc.open_messages), False, False, 0)
         box.pack_start(sc.mnemonic_button("Sign _out", self.on_sign_out),
                        False, False, 0)
-        return box
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(box)
+        return scroll
+
+    def on_choose_photo(self):
+        d = Gtk.FileChooserDialog(title="Choose a picture", transient_for=self,
+                                  action=Gtk.FileChooserAction.OPEN)
+        d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("_Choose", Gtk.ResponseType.OK)
+        f = Gtk.FileFilter()
+        f.set_name("Pictures")
+        for e in ("png", "jpg", "jpeg", "webp", "gif"):
+            f.add_pattern("*." + e)
+            f.add_pattern("*." + e.upper())
+        d.add_filter(f)
+        if d.run() == Gtk.ResponseType.OK:
+            self.p_photo_file = d.get_filename()
+            self.p_photo_label.set_text(
+                "New picture: " + os.path.basename(self.p_photo_file) +
+                ". Describe it below, then save.")
+            d.destroy()
+            self.p_alt.grab_focus()
+            self.status("Picture chosen. Now describe it.")
+            return
+        d.destroy()
+
+    def on_remove_photo(self):
+        self.p_photo = ""
+        self.p_photo_file = None
+        self.p_alt.set_text("")
+        self.p_photo_label.set_text("No picture. Save to remove it.")
+        self.status("Your picture will be removed when you save.")
 
     def load_profile(self):
         self.server_label.set_text(f"Signed in as {self.client.username} on "
@@ -1120,15 +1363,60 @@ class MainWindow(Gtk.Window):
             self.p_name.set_text(out["name"])
             self.p_town.set_text(out["hometown"])
             self.p_bio.get_buffer().set_text(out["bio"])
+            self.p_work.set_text(out["work"])
+            self.p_school.set_text(out["school"])
+            self.p_likes.set_text(out["interests"])
+            self.p_site.set_text(out["website"])
+            m, _, d = (out["birthday"] or "-").partition("-")
+            self.p_month.set_active_id(m)
+            self.p_day.set_active_id(d)
+            self.p_photo = out["photo"].replace("/media/", "")
+            self.p_photo_file = None
+            self.p_alt.set_text(out["photo_alt"])
+            self.p_photo_label.set_text(
+                f"Your picture: {out['photo_alt']}." if out["photo"]
+                else "No picture.")
             self.who.set_text(f"Signed in as {out['name']}.")
         self.client.run("GET", "me", None, done)
 
     def on_save_profile(self):
+        m, d = self.p_month.get_active_id() or "", self.p_day.get_active_id() or ""
+        if bool(m) != bool(d):
+            self.status("Choose both the month and the day of your birthday, "
+                        "or neither.")
+            return
+        if (self.p_photo or self.p_photo_file) and \
+                not self.p_alt.get_text().strip():
+            self.status("Describe your picture, for people who cannot see "
+                        "it.")
+            self.p_alt.grab_focus()
+            return
         body = {"name": self.p_name.get_text(),
                 "hometown": self.p_town.get_text(),
-                "bio": sc.text_of(self.p_bio)}
-        self.client.run("PUT", "me", body, lambda o, e: self.status(
-            str(e) if e else "Your profile is saved."))
+                "work": self.p_work.get_text(),
+                "school": self.p_school.get_text(),
+                "birthday": f"{m}-{d}" if m else "",
+                "interests": self.p_likes.get_text(),
+                "website": self.p_site.get_text(),
+                "bio": sc.text_of(self.p_bio),
+                "photo": self.p_photo, "photo_alt": self.p_alt.get_text()}
+
+        def saved(o, e):
+            self.status(str(e) if e else "Your profile is saved.")
+            if not e:
+                self.load_profile()
+
+        def uploaded(media, err):
+            if err:
+                self.status(str(err))
+                return
+            body["photo"] = media
+            self.client.run("PUT", "me", body, saved)
+        if self.p_photo_file:
+            self.status("Uploading your picture.")
+            self.client.upload(self.p_photo_file, "image", uploaded)
+        else:
+            self.client.run("PUT", "me", body, saved)
 
     def on_checks(self, *_):
         self.client.settings["speak"] = self.speak_check.get_active()
@@ -1186,7 +1474,7 @@ class ProfileDialog(Gtk.Dialog):
 
 def main():
     if "--version" in sys.argv:
-        print("Sona Social 1.1.0")
+        print("Sona Social 1.2.0")
         return
     client = sc.Client()
     while True:

@@ -31,7 +31,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = "1.1.0"
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sona_games  # noqa: E402
+
+VERSION = "1.2.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 WEB_DIRS = [os.path.join(HERE, "..", "web"),
             os.path.join(HERE, "..", "..", "share", "sona-social", "web")]
@@ -55,7 +58,16 @@ AUDIO_LIMIT = 30 * 1024 * 1024
 VIDEO_LIMIT = 100 * 1024 * 1024
 MEDIA_TYPES = {"mp3": "audio/mpeg", "ogg": "audio/ogg", "opus": "audio/ogg",
                "wav": "audio/wav", "flac": "audio/flac", "m4a": "audio/mp4",
-               "mp4": "video/mp4", "webm": "video/webm"}
+               "mp4": "video/mp4", "webm": "video/webm",
+               "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+               "webp": "image/webp", "gif": "image/gif"}
+IMAGE_LIMIT = 5 * 1024 * 1024
+PAGE_CATEGORIES = ("Club or group of friends", "Business or shop",
+                   "Music or band", "Cause or charity", "School or class",
+                   "Church or faith group", "Games", "Fan page", "Other")
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November",
+               "December"]
 PAGE = 20
 WAIT_SECONDS = 25
 SESSION_DAYS = 90
@@ -114,6 +126,24 @@ CREATE TABLE IF NOT EXISTS nudges (
 CREATE TABLE IF NOT EXISTS media (
   name TEXT PRIMARY KEY, owner INTEGER NOT NULL, kind TEXT NOT NULL,
   size INTEGER NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS pages (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+  about TEXT NOT NULL DEFAULT '', owner INTEGER NOT NULL,
+  created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS page_followers (
+  page_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  PRIMARY KEY (page_id, user_id));
+CREATE TABLE IF NOT EXISTS made_games (
+  id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, kind TEXT NOT NULL,
+  title TEXT NOT NULL, about TEXT NOT NULL DEFAULT '', data TEXT NOT NULL,
+  visibility TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS game_sessions (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, game TEXT NOT NULL,
+  state TEXT NOT NULL, scored INTEGER NOT NULL DEFAULT 0,
+  updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS game_scores (
+  user_id INTEGER NOT NULL, game TEXT NOT NULL, score INTEGER NOT NULL,
+  total INTEGER, created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS posts_user ON posts(user_id, id);
 CREATE INDEX IF NOT EXISTS posts_group ON posts(group_id, id);
 CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
@@ -179,6 +209,11 @@ class Store:
                          ("link", "TEXT NOT NULL DEFAULT ''"),
                          ("shared_id", "INTEGER")],
                "notifications": [("kind", "TEXT NOT NULL DEFAULT ''")]}
+        new["posts"] += [("page_id", "INTEGER"),
+                         ("game", "TEXT NOT NULL DEFAULT ''")]
+        new["users"] = [(c, "TEXT NOT NULL DEFAULT ''") for c in (
+            "work", "school", "birthday", "interests", "website", "photo",
+            "photo_alt")] + [("profile_done", "INTEGER NOT NULL DEFAULT 0")]
         for table, cols in new.items():
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for name, decl in cols:
@@ -212,7 +247,21 @@ class Store:
         return self.one("SELECT * FROM users WHERE id=?", (uid,))
 
     def person(self, row):
-        return {"username": row["username"], "name": row["name"]}
+        return {"username": row["username"], "name": row["name"],
+                "photo": f"/media/{row['photo']}" if row["photo"] else ""}
+
+    def profile(self, row):
+        """Everything a profile shows."""
+        bday = ""
+        if row["birthday"]:
+            m, d = row["birthday"].split("-")
+            bday = f"{MONTH_NAMES[int(m) - 1]} {int(d)}"
+        return dict(self.person(row), bio=row["bio"], hometown=row["hometown"],
+                    work=row["work"], school=row["school"],
+                    birthday=row["birthday"], birthday_words=bday,
+                    interests=row["interests"], website=row["website"],
+                    photo_alt=row["photo_alt"],
+                    profile_done=bool(row["profile_done"]))
 
     def is_friend(self, a, b):
         if a == b:
@@ -259,7 +308,7 @@ class Store:
         if post["group_id"]:
             return self.one("SELECT 1 FROM group_members WHERE group_id=? AND "
                             "user_id=?", (post["group_id"], me)) is not None
-        if post["visibility"] == "public":
+        if post["visibility"] == "public" or post["page_id"]:
             return True
         return self.is_friend(me, post["user_id"])
 
@@ -293,7 +342,55 @@ class Store:
                 "shared": self.shared_json(me, post, depth),
                 "share_count": self.one("SELECT COUNT(*) FROM posts WHERE "
                                         "shared_id=?", (post["id"],))[0],
-                "can_share": self.can_share(me, post)}
+                "can_share": self.can_share(me, post),
+                "page": self.page_brief(post["page_id"]),
+                "game": post["game"]}
+
+    def page_brief(self, page_id):
+        if not page_id:
+            return None
+        p = self.one("SELECT id, name FROM pages WHERE id=?", (page_id,))
+        return {"id": p["id"], "name": p["name"]} if p else None
+
+    def page_json(self, me, p):
+        n = self.one("SELECT COUNT(*) FROM page_followers WHERE page_id=?",
+                     (p["id"],))[0]
+        following = self.one("SELECT 1 FROM page_followers WHERE page_id=? "
+                             "AND user_id=?", (p["id"], me)) is not None
+        return {"id": p["id"], "name": p["name"], "category": p["category"],
+                "about": p["about"], "followers": n, "following": following,
+                "is_owner": p["owner"] == me,
+                "owner": self.person(self.user_by_id(p["owner"]))}
+
+    # ---------- games ----------
+    def find_game(self, me, key):
+        """The game for a key: a built-in one, or one someone made that
+        this person may see. Raises ApiError if there is none."""
+        if key in sona_games.BUILT_IN:
+            return sona_games.BUILT_IN[key], None
+        if key.startswith("made-") and key[5:].isdigit():
+            row = self.one("SELECT * FROM made_games WHERE id=?", (int(key[5:]),))
+            if row and (row["visibility"] == "public" or
+                        self.is_friend(me, row["owner"])) and \
+                    not self.blocked_between(me, row["owner"]):
+                return sona_games.made_game(row["id"], row["kind"],
+                                            row["title"], row["about"],
+                                            json.loads(row["data"])), row
+        raise ApiError(404, "That game was not found.")
+
+    def best(self, me, key):
+        row = self.one("SELECT score, total FROM game_scores WHERE user_id=? "
+                       "AND game=? ORDER BY CASE WHEN total IS NULL THEN 0 "
+                       "ELSE 1 END, score DESC LIMIT 1", (me, key))
+        if not row:
+            return ""
+        if key == "number":
+            row = self.one("SELECT MIN(score) FROM game_scores WHERE "
+                           "user_id=? AND game=?", (me, key))
+            return f"Your best: {row[0]} tries"
+        if row["total"]:
+            return f"Your best: {row['score']} of {row['total']}"
+        return f"Your best: {row['score']}"
 
     def shared_json(self, me, post, depth):
         if not post["shared_id"]:
@@ -503,12 +600,14 @@ class Handler(BaseHTTPRequestHandler):
             me = self.me()
         kind = query.get("type")
         ext = (query.get("ext") or "").lower().lstrip(".")
-        if kind not in ("audio", "video") or ext not in MEDIA_TYPES or \
-                not MEDIA_TYPES[ext].startswith(kind):
+        if kind not in ("audio", "video", "image") or ext not in MEDIA_TYPES \
+                or not MEDIA_TYPES[ext].startswith(kind):
             raise ApiError(400, "Songs can be MP3, OGG, Opus, WAV, FLAC or "
-                                "M4A. Reels can be MP4 or WebM.")
+                                "M4A. Reels can be MP4 or WebM. Pictures "
+                                "can be PNG, JPEG, WebP or GIF.")
         length = int(self.headers.get("Content-Length") or 0)
-        limit = AUDIO_LIMIT if kind == "audio" else VIDEO_LIMIT
+        limit = {"audio": AUDIO_LIMIT, "video": VIDEO_LIMIT,
+                 "image": IMAGE_LIMIT}[kind]
         if length <= 0:
             raise ApiError(400, "The file is empty.")
         if length > limit:
@@ -671,17 +770,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if head == "me":
             if method == "PUT":
-                b = self.body()
-                name = text_field(b, "name", MAX_NAME)
-                bio = text_field(b, "bio", MAX_BIO, required=False)
-                town = text_field(b, "hometown", MAX_NAME, required=False)
-                s.run("UPDATE users SET name=?, bio=?, hometown=? WHERE id=?",
-                      (name, bio, town, me))
-                s.commit()
+                self.save_profile(self.body(), me)
             row = s.user_by_id(me)
-            return {"username": row["username"], "name": row["name"],
-                    "bio": row["bio"], "hometown": row["hometown"],
-                    "is_admin": bool(row["is_admin"])}
+            return dict(s.profile(row), is_admin=bool(row["is_admin"]))
 
         if head == "users" and method == "GET" and len(parts) == 1:
             text = query.get("q", "").strip().lower()
@@ -706,8 +797,7 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM posts WHERE user_id=? AND group_id IS NULL "
                     "ORDER BY id DESC LIMIT ?", (row["id"], PAGE))
                 if s.can_see_post(me, p)]
-            return {"user": dict(s.person(row), bio=row["bio"],
-                                 hometown=row["hometown"],
+            return {"user": dict(s.profile(row),
                                  friends=len(s.friend_ids(row["id"])),
                                  relation=rel), "posts": posts}
 
@@ -793,8 +883,9 @@ class Handler(BaseHTTPRequestHandler):
             rows = s.q(
                 f"SELECT * FROM posts WHERE id<? AND ((group_id IS NULL AND "
                 f"user_id IN ({marks})) OR group_id IN (SELECT group_id FROM "
-                f"group_members WHERE user_id=?)) ORDER BY id DESC LIMIT ?",
-                (before, *ids, me, PAGE))
+                f"group_members WHERE user_id=?) OR page_id IN (SELECT "
+                f"page_id FROM page_followers WHERE user_id=?)) ORDER BY id "
+                f"DESC LIMIT ?", (before, *ids, me, me, PAGE))
             return {"posts": [s.post_json(me, p) for p in rows
                               if s.can_see_post(me, p)]}
 
@@ -817,6 +908,14 @@ class Handler(BaseHTTPRequestHandler):
                                  "AND user_id=?", (gid, me)):
                         raise ApiError(403, "Join the group to post in it.")
                     vis = "group"
+                page = b.get("page")
+                if page is not None:
+                    if gid is not None or not isinstance(page, int) or \
+                            not s.one("SELECT 1 FROM pages WHERE id=? AND "
+                                      "owner=?", (page, me)):
+                        raise ApiError(403, "Only the page's owner can post "
+                                            "on it.")
+                    vis = "public"
                 pid = s.run("INSERT INTO posts (user_id, group_id, text, "
                             "visibility, created, kind, title, artist, "
                             "description, media, link) VALUES "
@@ -825,6 +924,8 @@ class Handler(BaseHTTPRequestHandler):
                              extra["title"], extra["artist"],
                              extra["description"], extra["media"],
                              extra["link"]))
+                if page is not None:
+                    s.run("UPDATE posts SET page_id=? WHERE id=?", (page, pid))
                 s.commit()
                 return s.post_json(me, s.one("SELECT * FROM posts WHERE id=?",
                                              (pid,)))
@@ -919,6 +1020,75 @@ class Handler(BaseHTTPRequestHandler):
                 f"ORDER BY id DESC LIMIT ?", (kind, before, *ids, PAGE))
             return {"posts": [s.post_json(me, p) for p in rows
                               if s.can_see_post(me, p)]}
+
+        if head == "pages":
+            if method == "GET" and len(parts) == 1:
+                rows = s.q("SELECT p.* FROM pages p ORDER BY EXISTS(SELECT 1 "
+                           "FROM page_followers f WHERE f.page_id=p.id AND "
+                           "f.user_id=?) DESC, lower(p.name)", (me,))
+                return {"pages": [s.page_json(me, p) for p in rows
+                                  if not s.blocked_between(me, p["owner"])],
+                        "categories": list(PAGE_CATEGORIES)}
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                name = text_field(b, "name", MAX_NAME)
+                cat = b.get("category")
+                if cat not in PAGE_CATEGORIES:
+                    raise ApiError(400, "Choose what kind of page it is.")
+                about = text_field(b, "about", MAX_BIO, required=False)
+                pid = s.run("INSERT INTO pages (name, category, about, owner, "
+                            "created) VALUES (?,?,?,?,?)",
+                            (name, cat, about, me, time.time()))
+                s.run("INSERT INTO page_followers VALUES (?,?)", (pid, me))
+                s.commit()
+                return s.page_json(me, s.one("SELECT * FROM pages WHERE id=?",
+                                             (pid,)))
+            if len(parts) >= 2:
+                pg = s.one("SELECT * FROM pages WHERE id=?", (parts[1],))
+                if not pg or s.blocked_between(me, pg["owner"]):
+                    raise ApiError(404, "That page was not found.")
+                if len(parts) == 2 and method == "GET":
+                    before = int(query.get("before") or 2 ** 62)
+                    posts = [s.post_json(me, p) for p in s.q(
+                        "SELECT * FROM posts WHERE page_id=? AND id<? ORDER "
+                        "BY id DESC LIMIT ?", (pg["id"], before, PAGE))]
+                    return {"page": s.page_json(me, pg), "posts": posts}
+                if len(parts) == 2 and method == "PUT":
+                    if pg["owner"] != me:
+                        raise ApiError(403, "Only the page's owner can change "
+                                            "it.")
+                    b = self.body()
+                    s.run("UPDATE pages SET about=? WHERE id=?",
+                          (text_field(b, "about", MAX_BIO, required=False),
+                           pg["id"]))
+                    s.commit()
+                    return s.page_json(me, s.one("SELECT * FROM pages WHERE "
+                                                 "id=?", (pg["id"],)))
+                if len(parts) == 2 and method == "DELETE":
+                    if pg["owner"] != me and not s.is_admin(me):
+                        raise ApiError(403, "Only the page's owner can delete "
+                                            "it.")
+                    for r in s.q("SELECT id FROM posts WHERE page_id=?",
+                                 (pg["id"],)):
+                        s.delete_post(r["id"])
+                    s.run("DELETE FROM page_followers WHERE page_id=?",
+                          (pg["id"],))
+                    s.run("DELETE FROM pages WHERE id=?", (pg["id"],))
+                    s.commit()
+                    return {"ok": True}
+                if parts[2:] in (["follow"], ["unfollow"]) and method == "POST":
+                    if parts[2] == "follow":
+                        s.run("INSERT OR IGNORE INTO page_followers VALUES "
+                              "(?,?)", (pg["id"], me))
+                    else:
+                        s.run("DELETE FROM page_followers WHERE page_id=? AND "
+                              "user_id=?", (pg["id"], me))
+                    s.commit()
+                    return s.page_json(me, pg)
+            raise ApiError(404, "Not found.")
+
+        if head == "games":
+            return self.games_api(method, parts, me)
 
         if head == "nudges":
             if method == "GET" and len(parts) == 1:
@@ -1173,6 +1343,175 @@ class Handler(BaseHTTPRequestHandler):
 
         raise ApiError(404, "Not found.")
 
+    def save_profile(self, b, me):
+        s = self.store
+        row = s.user_by_id(me)
+        name = text_field(b, "name", MAX_NAME)
+        fields = {"bio": MAX_BIO, "hometown": MAX_NAME, "work": MAX_NAME * 2,
+                  "school": MAX_NAME * 2, "interests": MAX_BIO}
+        values = {k: text_field(b, k, n, required=False) if k in b
+                  else row[k] for k, n in fields.items()}
+        bday = b.get("birthday", row["birthday"]) or ""
+        if bday:
+            m = re.fullmatch(r"(\d{2})-(\d{2})", str(bday))
+            if not m or not 1 <= int(m.group(1)) <= 12 or \
+                    not 1 <= int(m.group(2)) <= 31:
+                raise ApiError(400, "Choose the month and day of your "
+                                    "birthday.")
+        site = text_field(b, "website", 300, required=False) \
+            if "website" in b else row["website"]
+        if site and not site.startswith(("https://", "http://")):
+            site = "https://" + site
+        photo, alt = row["photo"], row["photo_alt"]
+        if "photo" in b:
+            new = b.get("photo") or ""
+            if new and new != photo:
+                m = s.one("SELECT * FROM media WHERE name=? AND owner=? AND "
+                          "kind='image'", (new, me))
+                if not m:
+                    raise ApiError(400, "That picture was not found. Choose "
+                                        "it again.")
+            if photo and photo != new:
+                s.run("DELETE FROM media WHERE name=?", (photo,))
+                try:
+                    os.remove(os.path.join(s.media_dir, photo))
+                except OSError:
+                    pass
+            photo = new
+        if "photo_alt" in b:
+            alt = text_field(b, "photo_alt", 300, required=False)
+        if photo and not alt:
+            raise ApiError(400, "Describe your picture, for people who cannot "
+                                "see it.")
+        s.run("UPDATE users SET name=?, bio=?, hometown=?, work=?, school=?, "
+              "interests=?, birthday=?, website=?, photo=?, photo_alt=?, "
+              "profile_done=1 WHERE id=?",
+              (name, values["bio"], values["hometown"], values["work"],
+               values["school"], values["interests"], bday, site, photo,
+               alt if photo else "", me))
+        s.commit()
+
+    def games_api(self, method, parts, me):
+        s = self.store
+        if method == "GET" and len(parts) == 1:
+            cats = []
+            for cat in sona_games.CATEGORY_ORDER:
+                games = [{"key": g.key, "title": g.title, "about": g.about,
+                          "best": s.best(me, g.key)}
+                         for g in sona_games.BUILT_IN.values()
+                         if g.category == cat]
+                cats.append({"name": cat, "games": games})
+            ids = s.friend_ids(me) + [me]
+            marks = ",".join("?" * len(ids))
+            made = [{"key": f"made-{r['id']}", "title": r["title"],
+                     "about": r["about"], "kind": r["kind"],
+                     "author": s.person(s.user_by_id(r["owner"])),
+                     "best": s.best(me, f"made-{r['id']}"),
+                     "can_delete": r["owner"] == me or s.is_admin(me)}
+                    for r in s.q(f"SELECT * FROM made_games WHERE "
+                                 f"visibility='public' OR owner IN ({marks}) "
+                                 f"ORDER BY id DESC LIMIT 100", ids)
+                    if not s.blocked_between(me, r["owner"])]
+            return {"categories": cats, "made": made}
+        if method == "POST" and len(parts) == 1:
+            b = self.body()
+            kind = b.get("kind")
+            if kind not in ("trivia", "personality"):
+                raise ApiError(400, "Make a trivia quiz or a personality "
+                                    "test.")
+            title = text_field(b, "title", 100)
+            about = text_field(b, "about", MAX_BIO, required=False)
+            vis = b.get("visibility", "friends")
+            if vis not in ("friends", "public"):
+                raise ApiError(400, "Visibility is friends or public.")
+            try:
+                data = sona_games.check_made(kind, b.get("data"))
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+            gid = s.run("INSERT INTO made_games (owner, kind, title, about, "
+                        "data, visibility, created) VALUES (?,?,?,?,?,?,?)",
+                        (me, kind, title, about, json.dumps(data), vis,
+                         time.time()))
+            what = "trivia quiz" if kind == "trivia" else "personality test"
+            s.run("INSERT INTO posts (user_id, text, visibility, created, "
+                  "kind, game) VALUES (?,?,?,?, 'post', ?)",
+                  (me, f"I made a new {what}: {title}. Can you play it?",
+                   vis, time.time(), f"made-{gid}"))
+            s.commit()
+            return {"key": f"made-{gid}"}
+        if method == "DELETE" and len(parts) == 2 and \
+                parts[1].startswith("made-") and parts[1][5:].isdigit():
+            row = s.one("SELECT * FROM made_games WHERE id=?",
+                        (int(parts[1][5:]),))
+            if not row:
+                raise ApiError(404, "That game was not found.")
+            if row["owner"] != me and not s.is_admin(me):
+                raise ApiError(403, "Only the person who made it can delete "
+                                    "it.")
+            for r in s.q("SELECT id FROM posts WHERE game=?", (parts[1],)):
+                s.delete_post(r["id"])
+            s.run("DELETE FROM made_games WHERE id=?", (row["id"],))
+            s.commit()
+            return {"ok": True}
+        if method == "POST" and parts[1:] == ["play"]:
+            key = str(self.body().get("key", ""))
+            game, _row = s.find_game(me, key)
+            rng = sona_games.new_rng()
+            state = game.start(rng, s.user_by_id(me)["name"])
+            sid = secrets.token_urlsafe(12)
+            s.run("DELETE FROM game_sessions WHERE updated<?",
+                  (time.time() - 86400,))
+            s.run("INSERT INTO game_sessions (id, user_id, game, state, "
+                  "updated) VALUES (?,?,?,?,?)",
+                  (sid, me, key, json.dumps(state), time.time()))
+            s.commit()
+            return self.game_view(game, sid, key, state)
+        if len(parts) >= 3 and parts[1] == "session":
+            row = s.one("SELECT * FROM game_sessions WHERE id=? AND user_id=?",
+                        (parts[2], me))
+            if not row:
+                raise ApiError(404, "That game has ended. Start it again.")
+            game, _r = s.find_game(me, row["game"])
+            state = json.loads(row["state"])
+            if parts[3:] == [] and method == "POST":
+                view = game.view(state)
+                if not view["done"]:
+                    game.answer(state, self.body().get("answer"),
+                                sona_games.new_rng())
+                view = game.view(state)
+                scored = row["scored"]
+                if view["done"] and not scored and view.get("score") is not None:
+                    s.run("INSERT INTO game_scores VALUES (?,?,?,?,?)",
+                          (me, row["game"], view["score"], view.get("total"),
+                           time.time()))
+                    scored = 1
+                s.run("UPDATE game_sessions SET state=?, scored=?, updated=? "
+                      "WHERE id=?", (json.dumps(state), scored, time.time(),
+                                     row["id"]))
+                s.commit()
+                return self.game_view(game, row["id"], row["game"], state)
+            if parts[3:] == ["share"] and method == "POST":
+                view = game.view(state)
+                if not view["done"] or not view.get("share"):
+                    raise ApiError(400, "Finish the game first.")
+                vis = self.body().get("visibility", "friends")
+                if vis not in ("friends", "public"):
+                    vis = "friends"
+                pid = s.run("INSERT INTO posts (user_id, text, visibility, "
+                            "created, kind, game) VALUES (?,?,?,?, 'post', ?)",
+                            (me, view["share"], vis, time.time(), row["game"]))
+                s.commit()
+                return s.post_json(me, s.one("SELECT * FROM posts WHERE id=?",
+                                             (pid,)))
+        raise ApiError(404, "Not found.")
+
+    def game_view(self, game, sid, key, state):
+        view = game.view(state)
+        return dict(view, session=sid, key=key, title=game.title,
+                    category=game.category,
+                    best=self.store.best(self.me(), key) if view["done"]
+                    else "")
+
     def post_extras(self, kind, b, me):
         """Check the parts a song or a reel needs."""
         s = self.store
@@ -1255,8 +1594,22 @@ def report_text(s, r):
 
 
 def remove_user(s, uid):
-    for row in s.q("SELECT id FROM posts WHERE user_id=?", (uid,)):
+    for row in s.q("SELECT id FROM posts WHERE user_id=? OR page_id IN "
+                   "(SELECT id FROM pages WHERE owner=?)", (uid, uid)):
         s.delete_post(row["id"])
+    for sql in ("DELETE FROM page_followers WHERE user_id=? OR page_id IN "
+                "(SELECT id FROM pages WHERE owner=?)",
+                "DELETE FROM pages WHERE owner=?",
+                "DELETE FROM made_games WHERE owner=?",
+                "DELETE FROM game_sessions WHERE user_id=?",
+                "DELETE FROM game_scores WHERE user_id=?"):
+        s.run(sql, (uid,) * sql.count("?"))
+    photo = s.user_by_id(uid)["photo"]
+    if photo:
+        try:
+            os.remove(os.path.join(s.media_dir, photo))
+        except OSError:
+            pass
     for sql in (
             "DELETE FROM reactions WHERE post_id IN (SELECT id FROM posts "
             "WHERE user_id=?)",
@@ -1292,6 +1645,14 @@ def looks_like(ext, head):
         return head[4:8] == b"ftyp"
     if ext == "webm":
         return head.startswith(b"\x1a\x45\xdf\xa3")
+    if ext == "png":
+        return head.startswith(b"\x89PNG")
+    if ext in ("jpg", "jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == "gif":
+        return head.startswith(b"GIF8")
+    if ext == "webp":
+        return head.startswith(b"RIFF") and head[8:12] == b"WEBP"
     return False
 
 

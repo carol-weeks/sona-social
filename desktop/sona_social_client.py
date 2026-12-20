@@ -524,6 +524,9 @@ class SignIn(Gtk.Dialog):
             say(str(err), "important")
             return
         self.client.signed_in(out)
+        if self.mode_new.get_active():
+            self.client.settings["new_account"] = True
+            self.client.save()
         self.done = True
         self.response(Gtk.ResponseType.ACCEPT)
 

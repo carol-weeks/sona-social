@@ -5,7 +5,7 @@
 let py = pkgs.python3.withPackages (p: [ p.pygobject3 ]);
 in pkgs.stdenv.mkDerivation {
   pname = "sona-social";
-  version = "1.1.0";
+  version = "1.2.0";
   src = pkgs.lib.cleanSource ./.;
   nativeBuildInputs = [ pkgs.wrapGAppsHook3 pkgs.gobject-introspection ];
   # GStreamer plays songs and the sound of reels in the desktop app.
@@ -20,6 +20,8 @@ in pkgs.stdenv.mkDerivation {
     lib=$out/lib/sona-social
     install -Dm644 desktop/sona_social_client.py $lib/sona_social_client.py
     install -Dm755 server/sona_social_server.py $lib/sona_social_server.py
+    install -Dm644 server/sona_games.py $lib/sona_games.py
+    install -Dm644 desktop/sona_social_games.py $lib/sona_social_games.py
     install -Dm755 desktop/sona_social.py $lib/sona_social.py
     install -Dm755 desktop/sona_messages.py $lib/sona_messages.py
     mkdir -p $out/bin $out/share/sona-social

@@ -131,7 +131,7 @@ function viewSignin() {
         name: join.querySelector("#su-name").value,
         username: join.querySelector("#su-user").value,
         password: join.querySelector("#su-pass").value });
-      await signedIn(r);
+      await signedIn(r, "#/profile-edit/welcome");
       announce("Your account is ready. Welcome to Sona Social.");
     }, join.querySelector("button"));
   });
@@ -140,11 +140,11 @@ function viewSignin() {
     signin, join);
 }
 
-async function signedIn(r) {
+async function signedIn(r, next) {
   state.token = r.token;
   localStorage.setItem("sonaSocialToken", r.token);
   await loadMe();
-  location.hash = "#/feed";
+  location.hash = next || "#/feed";
 }
 
 async function loadMe() {
@@ -207,12 +207,15 @@ function postCard(post, opts = {}) {
       } }) : null);
   const what = post.kind === "music" ? " shared a song" : post.kind === "reel" ? " shared a reel"
     : post.shared ? " shared a post" : "";
+  const who = post.page ? el("a", { href: `#/page/${post.page.id}`, text: `${post.page.name} (page)` }) : personLink(post.author);
+  const avatar = !post.page && post.author.photo ? el("img", { class: "avatar", src: post.author.photo, alt: "" }) : null;
   return el("article", { "aria-labelledby": `post-${post.id}-h` },
-    el(heading, { id: `post-${post.id}-h` }, personLink(post.author), what, where),
+    el(heading, { id: `post-${post.id}-h` }, avatar, who, what, where),
     el("p", { class: "meta", text: `${ago(post.created)}${vis}` }),
     post.text ? el("p", { class: "text", text: post.text }) : null,
     mediaPart(post),
     post.shared ? sharedPart(post.shared) : null,
+    post.game ? el("p", {}, el("a", { class: "button-link", href: `#/play/${post.game}`, text: "Play this game" })) : null,
     summary, actions, shareBox);
 }
 
@@ -426,7 +429,13 @@ function viewCreate(startKind) {
       location.hash = k === "music" ? "#/music" : k === "reel" ? "#/reels" : `#/post/${p.id}`;
     }, form.querySelector("button[type=submit]")).finally(() => { if (progress.textContent.startsWith("Uploading")) progress.textContent = ""; });
   });
-  page("Create", form);
+  const more = el("section", { "aria-labelledby": "h-more" }, el("h2", { id: "h-more", text: "More to create" }),
+    el("ul", { class: "list" },
+      el("li", {}, el("a", { href: "#/groups/new", text: "Start a group" }), ": people who share an interest talk together."),
+      el("li", {}, el("a", { href: "#/pages/new", text: "Make a page" }), ": for a club, a business, a band or a cause."),
+      el("li", {}, el("a", { href: "#/make-game", text: "Make a game" }), ": a trivia quiz or a \"Which one are you?\" test."),
+      el("li", {}, el("a", { href: "#/profile-edit", text: "Create or edit your profile" }), ": your picture, birthday, likes and more.")));
+  page("Create", more, form);
 }
 
 async function viewMedia(kind) {
@@ -520,9 +529,15 @@ async function viewProfile(username) {
   const facts = el("ul", { class: "list" },
     el("li", { text: `User name: ${u.username}` }),
     u.hometown ? el("li", { text: `Lives in ${u.hometown}` }) : null,
+    u.work ? el("li", { text: `Works at ${u.work}` }) : null,
+    u.school ? el("li", { text: `Went to ${u.school}` }) : null,
+    u.birthday_words ? el("li", { text: `Birthday: ${u.birthday_words}` }) : null,
+    u.interests ? el("li", { text: `Likes: ${u.interests}` }) : null,
+    u.website ? el("li", {}, "Website: ", el("a", { href: u.website, rel: "noopener noreferrer", target: "_blank", text: u.website })) : null,
     el("li", { text: `${u.friends} friend${u.friends === 1 ? "" : "s"}` }),
     u.relation !== "you" ? el("li", { text: `You: ${u.relation === "none" ? "not friends yet" : u.relation}` }) : null);
-  const extra = u.relation === "you" ? el("p", {}, el("a", { href: "#/settings", text: "Edit my profile" })) :
+  const photo = u.photo ? el("img", { class: "profile-photo", src: u.photo, alt: u.photo_alt || `${u.name}'s picture` }) : null;
+  const extra = u.relation === "you" ? el("p", {}, el("a", { href: "#/profile-edit", text: "Edit my profile" })) :
     el("div", { class: "actions" },
       el("button", { type: "button", class: "plain", text: u.relation === "blocked" ? "Unblock" : "Block",
         onclick: () => guard(async () => {
@@ -531,7 +546,7 @@ async function viewProfile(username) {
           announce(u.relation === "blocked" ? "Unblocked." : "Blocked."); route();
         }) }),
       el("button", { type: "button", class: "plain", text: "Report", onclick: () => report("user", null, u.username) }));
-  page(u.name, el("section", { "aria-label": "About" }, u.bio ? el("p", { class: "text", text: u.bio }) : null, facts, holder, extra),
+  page(u.name, el("section", { "aria-label": "About" }, photo, u.bio ? el("p", { class: "text", text: u.bio }) : null, facts, holder, extra),
     u.relation === "you" ? composer(null, () => route()) : null,
     el("h2", { text: "Posts" }), postList(data.posts, "No posts to show."));
 }
@@ -568,7 +583,7 @@ async function viewFriends() {
 }
 
 // ---------- groups ----------
-async function viewGroups() {
+async function viewGroups(focusNew) {
   const data = await api("GET", "groups");
   const form = el("form", { class: "card" },
     el("h2", { text: "Start a group" }),
@@ -582,6 +597,7 @@ async function viewGroups() {
       location.hash = `#/group/${g.id}`;
     });
   });
+  setTimeout(() => { if (focusNew) form.querySelector("#g-name").focus(); }, 0);
   page("Groups", el("ul", { class: "list" }, data.groups.length ? data.groups.map((g) => el("li", {},
     el("a", { href: `#/group/${g.id}`, text: g.name }),
     `, ${g.members} member${g.members === 1 ? "" : "s"}${g.joined ? ", you are a member" : ""}`,
@@ -685,24 +701,304 @@ async function viewConversation(id) {
   refreshCounts();
 }
 
-// ---------- settings and admin ----------
-async function viewSettings() {
-  const me = await api("GET", "me");
-  const form = el("form", { class: "card" },
-    el("h2", { text: "My profile" }),
-    el("label", { for: "s-name", text: "Name" }), el("input", { id: "s-name", value: me.name, required: true, maxlength: "60" }),
-    el("label", { for: "s-town", text: "Where you live (optional)" }), el("input", { id: "s-town", value: me.hometown, maxlength: "60" }),
-    el("label", { for: "s-bio", text: "About you (optional)" }), el("textarea", { id: "s-bio", maxlength: "500" }),
-    el("button", { type: "submit", text: "Save" }));
-  form.querySelector("#s-bio").value = me.bio;
+// ---------- pages ----------
+async function viewPages(focusNew) {
+  const data = await api("GET", "pages");
+  const list = el("ul", { class: "list" }, data.pages.length ? data.pages.map((pg) => el("li", {},
+    el("a", { href: `#/page/${pg.id}`, text: pg.name }),
+    `, ${pg.category}, ${pg.followers} follower${pg.followers === 1 ? "" : "s"}${pg.is_owner ? ", your page" : pg.following ? ", you follow it" : ""}`,
+    pg.about ? el("p", { class: "meta", text: pg.about }) : null))
+    : el("li", { text: "No pages yet. Make the first one below." }));
+  const form = el("form", { class: "card", "aria-labelledby": "h-newpage" },
+    el("h2", { id: "h-newpage", text: "Make a page" }),
+    el("p", { class: "meta", text: "A page is for a club, a business, a band, a cause or anything people can follow. You post on it as the page." }),
+    el("label", { for: "pg-name", text: "Page name" }), el("input", { id: "pg-name", required: true, maxlength: "60" }),
+    el("label", { for: "pg-cat", text: "What kind of page is it?" }),
+    el("select", { id: "pg-cat" }, data.categories.map((c) => el("option", { value: c, text: c }))),
+    el("label", { for: "pg-about", text: "What is it about? (optional)" }), el("textarea", { id: "pg-about", maxlength: "500" }),
+    el("button", { type: "submit", text: "Make the page" }));
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     guard(async () => {
-      state.me = await api("PUT", "me", { name: form.querySelector("#s-name").value,
-        hometown: form.querySelector("#s-town").value, bio: form.querySelector("#s-bio").value });
-      announce("Saved.");
-    });
+      const pg = await api("POST", "pages", { name: form.querySelector("#pg-name").value,
+        category: form.querySelector("#pg-cat").value, about: form.querySelector("#pg-about").value });
+      announce(`Your page ${pg.name} is ready.`);
+      location.hash = `#/page/${pg.id}`;
+    }, form.querySelector("button"));
   });
+  page("Pages", el("h2", { text: "Pages to follow" }), list, form);
+  if (focusNew) form.querySelector("#pg-name").focus();
+}
+
+async function viewPage(id) {
+  const data = await api("GET", `pages/${id}`);
+  const pg = data.page;
+  const list = postList(data.posts, "No posts on this page yet.");
+  const follow = pg.is_owner ? null : el("button", { type: "button", text: pg.following ? "Unfollow" : "Follow",
+    "aria-pressed": pg.following ? "true" : "false",
+    onclick: () => guard(async () => { await api("POST", `pages/${id}/${pg.following ? "unfollow" : "follow"}`);
+      announce(pg.following ? `You stopped following ${pg.name}.` : `You follow ${pg.name}. Its posts show in your news feed.`); route(); }) });
+  let composerForm = null;
+  if (pg.is_owner) {
+    composerForm = el("form", { class: "card" },
+      el("label", { for: "pg-post", text: `Post as ${pg.name}` }),
+      el("textarea", { id: "pg-post", required: true, maxlength: "5000" }),
+      el("button", { type: "submit", text: "Post on the page" }));
+    composerForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      guard(async () => {
+        const p = await api("POST", "posts", { text: composerForm.querySelector("textarea").value, page: pg.id });
+        composerForm.querySelector("textarea").value = "";
+        list.querySelector("p:not([class])")?.remove(); list.prepend(postCard(p));
+        announce("Posted on the page.");
+      });
+    });
+  }
+  page(pg.name, el("section", { "aria-label": "About this page" },
+    el("p", { class: "meta", text: `${pg.category}. ${pg.followers} follower${pg.followers === 1 ? "" : "s"}. Made by ${pg.owner.name}.` }),
+    pg.about ? el("p", { class: "text", text: pg.about }) : null,
+    el("div", { class: "actions" }, follow,
+      pg.is_owner ? el("button", { type: "button", class: "plain", text: "Delete this page", onclick: () => guard(async () => {
+        if (!confirm(`Delete the page ${pg.name} and all its posts?`)) return;
+        await api("DELETE", `pages/${id}`); announce("The page was deleted."); location.hash = "#/pages"; }) }) : null)),
+    composerForm, el("h2", { text: "Posts" }), list);
+}
+
+// ---------- games ----------
+async function viewGames() {
+  const data = await api("GET", "games");
+  const gameItem = (g, by) => el("li", { class: "game" },
+    el("h3", { text: g.title }),
+    by ? el("p", { class: "meta" }, "Made by ", personLink(by)) : null,
+    g.about ? el("p", { text: g.about }) : null,
+    g.best ? el("p", { class: "meta", text: g.best }) : null,
+    el("div", { class: "actions" },
+      el("a", { class: "button-link", href: `#/play/${g.key}`, text: `Play ${g.title}` }),
+      g.can_delete ? el("button", { type: "button", class: "plain", text: "Delete this game",
+        onclick: () => guard(async () => { if (!confirm(`Delete ${g.title}?`)) return; await api("DELETE", `games/${g.key}`); announce("Deleted."); route(); }) }) : null));
+  page("Games",
+    el("p", { text: "Every game works with a screen reader, a braille display, a keyboard, a mouse or touch. There are no timers: take all the time you need." }),
+    el("p", {}, el("a", { href: "#/make-game", text: "Make your own game" })),
+    el("div", {}, data.categories.map((c) => el("section", { "aria-labelledby": `h-cat-${c.name.replace(/\W/g, "")}` },
+      el("h2", { id: `h-cat-${c.name.replace(/\W/g, "")}`, text: c.name }),
+      el("ul", { class: "list" }, c.games.map((g) => gameItem(g)))))),
+    el("section", { "aria-labelledby": "h-made" }, el("h2", { id: "h-made", text: "Games made by people" }),
+      el("ul", { class: "list" }, data.made.length ? data.made.map((g) => gameItem(g, g.author))
+        : el("li", { text: "None yet. Make the first one." }))));
+}
+
+async function viewPlay(key) {
+  let view = await api("POST", "games/play", { key });
+  const text = el("p", { id: "game-text", class: "game-text", tabindex: "-1" });
+  const progress = el("p", { class: "meta", id: "game-progress" });
+  const area = el("div", { class: "game-area" });
+  function show(v, first) {
+    view = v;
+    text.textContent = v.text;
+    progress.textContent = [v.progress, v.score !== null && v.score !== undefined && !v.done && v.total ? `Score: ${v.score}` : ""].filter(Boolean).join(". ");
+    area.replaceChildren();
+    if (v.input) {
+      const form = el("form", { class: "game-input" },
+        el("label", { for: "game-answer", text: v.input.label }),
+        el("input", { id: "game-answer", autocomplete: "off", autocapitalize: "off", spellcheck: "false" }),
+        el("button", { type: "submit", text: "Answer" }));
+      form.addEventListener("submit", (ev) => { ev.preventDefault(); send(form.querySelector("input").value); });
+      area.append(form);
+    }
+    if (v.choices.length) {
+      area.append(el("ul", { class: "choices", "aria-label": "Choices" },
+        v.choices.map((c) => el("li", {}, el("button", { type: "button", class: "choice", text: c.label, onclick: () => send(c.value) })))));
+    }
+    if (v.done) {
+      area.append(el("div", { class: "actions" },
+        v.best ? el("p", { class: "meta", text: v.best }) : null,
+        el("button", { type: "button", text: "Play again", onclick: () => guard(async () => show(await api("POST", "games/play", { key }))) }),
+        v.share ? el("button", { type: "button", class: "plain", text: "Share my result", onclick: () => guard(async () => {
+          await api("POST", `games/session/${v.session}/share`, { visibility: "friends" }); announce("Your result is shared with your friends."); }) }) : null,
+        el("a", { href: "#/games", text: "All games" })));
+      play(v.score === v.total && v.total ? "notification" : "sent");
+    }
+    if (!first) {
+      // After an answer, the screen reader starts at the new text.
+      text.focus();
+    }
+  }
+  async function send(answer) {
+    await guard(async () => show(await api("POST", `games/session/${view.session}`, { answer })));
+  }
+  page(view.title, el("section", { class: "game-box", "aria-label": "Game" }, progress, text, area),
+    el("p", { class: "meta", text: "After each answer, the game text is read first. Then use Tab or the arrow keys to reach the choices." }));
+  show(view, true);
+  text.focus();
+}
+
+function viewMakeGame() {
+  const holder = el("div");
+  const kindBox = el("fieldset", {}, el("legend", { text: "What kind of game?" }),
+    el("label", { class: "choice" }, el("input", { type: "radio", name: "mk-kind", value: "trivia", checked: true }), " A trivia quiz: questions with one right answer"),
+    el("label", { class: "choice" }, el("input", { type: "radio", name: "mk-kind", value: "personality" }), " A \"Which one are you?\" test: each answer leads to a result"));
+  const results = el("div");
+  const questions = el("div");
+  const resultsBox = el("section", { "aria-labelledby": "h-mk-results" }, el("h2", { id: "h-mk-results", text: "Results" }),
+    el("p", { class: "meta", text: "Two to six results, like Spring, Summer, Autumn and Winter." }), results,
+    el("button", { type: "button", class: "plain", text: "Add a result", onclick: () => { addResult(); renumber(); results.lastChild.querySelector("input").focus(); } }));
+  const kind = () => kindBox.querySelector("input:checked").value;
+  function resultNames() {
+    return [...results.children].map((r, i) => r.querySelector("input").value.trim() || `Result ${i + 1}`);
+  }
+  function addResult() {
+    const n = results.children.length + 1;
+    results.append(el("fieldset", { class: "mk-result" }, el("legend", { text: `Result ${n}` }),
+      el("label", { text: "Name of the result" }, el("input", { maxlength: "80", class: "r-name" })),
+      el("label", { text: "What this result means" }, el("textarea", { maxlength: "400", class: "r-about", rows: "2" })),
+      el("button", { type: "button", class: "plain", text: `Remove result ${n}`, onclick: (ev) => { ev.target.closest("fieldset").remove(); renumber(); } })));
+  }
+  function addQuestion() {
+    const n = questions.children.length + 1;
+    const answers = [0, 1, 2, 3].map((i) => el("div", { class: "mk-answer" },
+      el("label", { text: `Answer ${i + 1}${i > 1 ? " (optional)" : ""}` }, el("input", { maxlength: "150", class: "a-text" })),
+      el("label", { class: "mk-trivia" }, el("input", { type: "radio", name: `right-${Date.now()}-${n}`, class: "a-right", checked: i === 0 }), " This is the right answer"),
+      el("label", { class: "mk-pers" }, "This answer leads to ", el("select", { class: "a-result" }))));
+    questions.append(el("fieldset", { class: "mk-question" }, el("legend", { text: `Question ${n}` }),
+      el("label", { text: "The question" }, el("input", { maxlength: "300", class: "q-text" })), answers,
+      el("button", { type: "button", class: "plain", text: `Remove question ${n}`, onclick: (ev) => { ev.target.closest("fieldset").remove(); renumber(); } })));
+  }
+  function renumber() {
+    [...questions.children].forEach((q, i) => {
+      q.querySelector("legend").textContent = `Question ${i + 1}`;
+      q.querySelector(":scope > button").textContent = `Remove question ${i + 1}`;
+    });
+    [...results.children].forEach((r, i) => {
+      r.querySelector("legend").textContent = `Result ${i + 1}`;
+      r.querySelector(":scope > button").textContent = `Remove result ${i + 1}`;
+    });
+    const names = resultNames();
+    questions.querySelectorAll("select.a-result").forEach((sel) => {
+      const keep = sel.value;
+      sel.replaceChildren(...names.map((nm, i) => el("option", { value: String(i), text: nm })));
+      if (keep && Number(keep) < names.length) sel.value = keep;
+    });
+    const pers = kind() === "personality";
+    resultsBox.hidden = !pers;
+    holder.querySelectorAll(".mk-trivia").forEach((x) => { x.hidden = pers; });
+    holder.querySelectorAll(".mk-pers").forEach((x) => { x.hidden = !pers; });
+  }
+  const form = el("form", { class: "card", "aria-labelledby": "h-mk" },
+    el("h2", { id: "h-mk", text: "Your game" }), kindBox,
+    el("label", { for: "mk-title", text: "Name of the game" }), el("input", { id: "mk-title", required: true, maxlength: "100" }),
+    el("label", { for: "mk-about", text: "What is it about? (optional)" }), el("textarea", { id: "mk-about", maxlength: "500", rows: "2" }),
+    el("label", { for: "mk-vis", text: "Who can play it" }), el("select", { id: "mk-vis" },
+      el("option", { value: "friends", text: "Friends" }), el("option", { value: "public", text: "Everyone" })),
+    resultsBox,
+    el("section", { "aria-labelledby": "h-mk-q" }, el("h2", { id: "h-mk-q", text: "Questions" }), questions,
+      el("button", { type: "button", class: "plain", text: "Add a question", onclick: () => { addQuestion(); renumber(); questions.lastChild.querySelector("input").focus(); } })),
+    el("button", { type: "submit", text: "Publish the game" }));
+  holder.append(form);
+  kindBox.addEventListener("change", renumber);
+  results.addEventListener("input", (ev) => { if (ev.target.classList.contains("r-name")) renumber(); });
+  addResult(); addResult(); addQuestion(); renumber();
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    guard(async () => {
+      const k = kind();
+      const qs = [...questions.children].map((q) => {
+        const rows = [...q.querySelectorAll(".mk-answer")].filter((a) => a.querySelector(".a-text").value.trim());
+        const base = { q: q.querySelector(".q-text").value.trim() };
+        if (k === "trivia") {
+          return { ...base, choices: rows.map((a) => a.querySelector(".a-text").value.trim()),
+            answer: Math.max(0, rows.findIndex((a) => a.querySelector(".a-right").checked)) };
+        }
+        return { ...base, choices: rows.map((a) => ({ text: a.querySelector(".a-text").value.trim(), result: Number(a.querySelector(".a-result").value || 0) })) };
+      });
+      if (k === "trivia" && qs.some((q, i) => !questions.children[i].querySelector(".a-right:checked")?.closest(".mk-answer").querySelector(".a-text").value.trim())) {
+        throw new Error("For each question, the right answer must have words in it.");
+      }
+      const data = { questions: qs };
+      if (k === "personality") {
+        data.results = [...results.children].map((r) => ({ name: r.querySelector(".r-name").value.trim(), about: r.querySelector(".r-about").value.trim() }));
+      }
+      const made = await api("POST", "games", { kind: k, title: form.querySelector("#mk-title").value,
+        about: form.querySelector("#mk-about").value, visibility: form.querySelector("#mk-vis").value, data });
+      announce("Your game is published, and a post about it is on your news feed.");
+      location.hash = `#/play/${made.key}`;
+    }, form.querySelector("button[type=submit]"));
+  });
+  page("Make a game", el("p", { text: "Make a trivia quiz or a \"Which one are you?\" test for your friends. Fill in the questions, then publish." }), holder);
+}
+
+// ---------- create or edit your profile ----------
+async function viewProfileEdit(welcome) {
+  const me = await api("GET", "me");
+  let photo = me.photo ? me.photo.replace("/media/", "") : "";
+  const preview = el("img", { class: "profile-photo", alt: "", src: me.photo || null, hidden: !me.photo });
+  const field = (id, label, value, attrs = {}) => [el("label", { for: id, text: label }),
+    el("input", { id, value: value || "", ...attrs })];
+  const [month, day] = (me.birthday || "-").split("-");
+  const monthSel = el("select", { id: "p-month" }, el("option", { value: "", text: "Not shown" }),
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+      .map((m, i) => el("option", { value: String(i + 1).padStart(2, "0"), text: m, selected: month === String(i + 1).padStart(2, "0") })));
+  const daySel = el("select", { id: "p-day" }, el("option", { value: "", text: "Not shown" }),
+    Array.from({ length: 31 }, (_, i) => el("option", { value: String(i + 1).padStart(2, "0"), text: String(i + 1), selected: day === String(i + 1).padStart(2, "0") })));
+  const removePhoto = el("button", { type: "button", class: "plain", text: "Remove my picture", hidden: !me.photo });
+  const form = el("form", { class: "card", "aria-labelledby": "h-prof" },
+    el("h2", { id: "h-prof", text: "Your picture" }),
+    preview,
+    el("label", { for: "p-photo", text: "Choose a picture: PNG, JPEG, WebP or GIF, up to 5 MB (optional)" }),
+    el("input", { id: "p-photo", type: "file", accept: ".png,.jpg,.jpeg,.webp,.gif,image/*" }),
+    removePhoto,
+    ...field("p-alt", "Describe your picture, for people who cannot see it", me.photo_alt, { maxlength: "300" }),
+    el("h2", { text: "About you" }),
+    ...field("p-name", "Your name", me.name, { required: true, maxlength: "60", autocomplete: "name" }),
+    ...field("p-town", "Where you live (optional)", me.hometown, { maxlength: "60" }),
+    ...field("p-work", "Where you work (optional)", me.work, { maxlength: "120" }),
+    ...field("p-school", "Where you went to school (optional)", me.school, { maxlength: "120" }),
+    el("fieldset", {}, el("legend", { text: "Birthday, without the year (optional)" }),
+      el("label", { for: "p-month", text: "Month" }), monthSel, el("label", { for: "p-day", text: "Day" }), daySel),
+    ...field("p-likes", "Things you like (optional)", me.interests, { maxlength: "500" }),
+    ...field("p-site", "Your website (optional)", me.website, { maxlength: "300", type: "text", inputmode: "url" }),
+    el("label", { for: "p-bio", text: "A few words about you (optional)" }), el("textarea", { id: "p-bio", maxlength: "500" }),
+    el("button", { type: "submit", text: welcome ? "Save my profile" : "Save" }),
+    welcome ? el("a", { href: "#/feed", class: "skip-link", text: "Skip for now, go to the news feed" }) : null,
+    el("p", { id: "p-progress", role: "status" }));
+  form.querySelector("#p-bio").value = me.bio;
+  form.querySelector("#p-photo").addEventListener("change", (ev) => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    preview.src = URL.createObjectURL(f); preview.hidden = false;
+    form.querySelector("#p-alt").focus();
+    announce("Picture chosen. Now describe it.");
+  });
+  removePhoto.addEventListener("click", () => {
+    photo = ""; preview.hidden = true; preview.removeAttribute("src");
+    form.querySelector("#p-photo").value = ""; form.querySelector("#p-alt").value = "";
+    removePhoto.hidden = true; announce("Your picture will be removed when you save.");
+  });
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const v = (id) => form.querySelector("#" + id).value.trim();
+    guard(async () => {
+      const file = form.querySelector("#p-photo").files[0];
+      if ((file || photo) && !v("p-alt")) { form.querySelector("#p-alt").focus(); throw new Error("Describe your picture, for people who cannot see it."); }
+      if ((v("p-month") === "") !== (v("p-day") === "")) throw new Error("Choose both the month and the day of your birthday, or neither.");
+      if (file) { form.querySelector("#p-progress").textContent = "Uploading your picture."; photo = await uploadFile(file, "image"); }
+      state.me = await api("PUT", "me", { name: v("p-name"), hometown: v("p-town"), work: v("p-work"),
+        school: v("p-school"), birthday: v("p-month") ? `${v("p-month")}-${v("p-day")}` : "",
+        interests: v("p-likes"), website: v("p-site"), bio: v("p-bio"), photo, photo_alt: v("p-alt") });
+      form.querySelector("#p-progress").textContent = "";
+      announce(welcome ? "Your profile is ready." : "Your profile is saved.");
+      location.hash = welcome ? "#/feed" : "#/me";
+    }, form.querySelector("button[type=submit]"));
+  });
+  page(welcome ? "Create your profile" : "Edit my profile",
+    welcome ? el("p", { text: "Tell your friends a little about yourself. Everything here is optional except your name, and you can change it later in My profile." }) : null,
+    form);
+}
+
+// ---------- settings and admin ----------
+async function viewSettings() {
+  const me = await api("GET", "me");
+  const form = el("section", {}, el("h2", { text: "My profile" }),
+    el("p", {}, el("a", { href: "#/profile-edit", text: "Edit my profile: picture, name, birthday and more" })));
   const sounds = el("input", { type: "checkbox", id: "s-sounds", checked: state.sounds });
   sounds.addEventListener("change", () => {
     state.sounds = sounds.checked;
@@ -809,7 +1105,10 @@ async function route() {
   const views = {
     signin: viewSignin, feed: viewFeed, post: () => viewPost(parts[1]),
     profile: () => viewProfile(parts[1]), me: () => viewProfile(state.me.username),
-    friends: viewFriends, groups: viewGroups, group: () => viewGroup(parts[1]),
+    friends: viewFriends, groups: () => viewGroups(parts[1] === "new"), group: () => viewGroup(parts[1]),
+    pages: () => viewPages(parts[1] === "new"), page: () => viewPage(parts[1]),
+    games: viewGames, play: () => viewPlay(parts[1]), "make-game": viewMakeGame,
+    "profile-edit": () => viewProfileEdit(parts[1] === "welcome"),
     notifications: viewNotifications, settings: viewSettings, admin: viewAdmin,
     create: () => viewCreate(parts[1]), music: () => viewMedia("music"), reels: () => viewMedia("reels"),
     pokes: viewPokes,
