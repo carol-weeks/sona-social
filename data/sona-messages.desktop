@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Sona Messages
-Comment=Private and group chats with your Talking With Sona friends
+Comment=Private and group chats with your Always Talking With Sona friends
 Exec=sona-messages
 Icon=mail-message-new
 Terminal=false
