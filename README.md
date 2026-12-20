@@ -1,0 +1,96 @@
+# Sona Social and Sona Messages
+
+A social network and a messaging app for Sona, made for screen readers
+first. People share posts with friends, react and comment, join groups,
+get notifications, and send private and group messages.
+
+There are three parts:
+
+- **The server** (`sona-social-server`). One small program that keeps
+  everything in one SQLite database and also serves the web page. It is
+  meant to run on Sona's website, sonalinux.com, so all Sona users can
+  find each other. Until it is put there, it runs on your own computer.
+- **The web page.** Works in any browser, also on phones.
+- **Two desktop apps** for Linux (GTK3): **Sona Social** and
+  **Sona Messages**. They use the same account.
+
+## Sona Social
+
+- **News feed:** your posts and your friends' posts, and posts in your
+  groups, newest first. Write a post and choose who can see it: friends
+  or everyone.
+- **Reactions:** Like, Love, Laugh, Wow, Sad and Care. **Comments** on
+  every post.
+- **Friends:** find people by name, send and accept friend requests,
+  unfriend, block.
+- **Groups:** start a group, join and leave, post in a group.
+- **Notifications:** friend requests, reactions, comments. They are
+  spoken and have a sound when they arrive.
+- **My profile:** your name, where you live and a few words about you.
+- **Reports:** report a post, comment, message or person. The first
+  account made on a server is its administrator and sees the reports
+  (on the web page, under Reports) and can remove things.
+
+## Sona Messages
+
+- Chats with one person, and group chats with a name.
+- New messages arrive at once. They are spoken through speech-dispatcher
+  and have a sound, so you hear them even while the screen reader is
+  reading something else. Both can be turned off in Sona Social, My
+  profile.
+- **F6** moves between the conversations, the messages and the box to
+  write in. **Enter** sends.
+- `sona-messages --to USERNAME` opens a chat with that person. Sona
+  Social's **Send a message** button does this.
+
+## Made for screen readers
+
+- In the desktop apps every list works the same way: the arrow keys move
+  through it, and the buttons after it work on the chosen line. Every
+  button and box has a name and an Alt key.
+- On the web page every view starts with a heading that gets focus. News
+  is announced through a live region. Posts are articles with headings,
+  so the heading keys jump from post to post. It follows the light or
+  dark setting of the computer.
+- Text that changes all the time (like "5 minutes ago") is not used in
+  places the screen reader would read again and again.
+
+## Try it on this computer
+
+    nix-build
+    ./result/bin/sona-social
+
+The first time, choose **Create a new account**. Leave the server address
+as it is (`http://127.0.0.1:8470`): the app starts the server on this
+computer by itself. The web page is then at http://127.0.0.1:8470/.
+
+To try friends and messages, make a second account on the web page in a
+private browser window.
+
+## Putting it on sonalinux.com
+
+See [DEPLOY.md](DEPLOY.md). sonalinux.com belongs to Chase, so only he
+can put it there.
+
+## Sounds
+
+The three sounds (new message, message sent, notification) are original
+chimes made by `tools/make_sounds.py`. They are 24-bit, 48,000 Hz,
+stereo WAV files.
+
+## Tests
+
+    python3 tests/test_server.py
+
+It starts a server with an empty database and tries every feature
+through the API. `nix-build` runs it too.
+
+## License
+
+Sona Social
+Copyright (C) 2026 Carol and Josh (jhdrummer3).
+
+Sona Social is free software under the GNU Affero General Public
+License, version 3 (AGPL-3.0). See the LICENSE file. Because it is
+AGPL, anyone who runs a changed copy of the server for others must
+offer them its source code.
