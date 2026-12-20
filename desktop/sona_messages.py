@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Sona Messages: private chats and group chats with Talking With Sona friends,
+"""Sona Messages: private chats and group chats with Always Talking With Sona friends,
 made for screen readers.
 
-Talking With Sona
+Always Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 
 Keys: F6 moves between the conversations, the messages and the box to
 write in. Enter sends. Every new message is spoken and has a sound
-(both can be turned off in Talking With Sona, My profile).
+(both can be turned off in Always Talking With Sona, My profile).
 
 sona-messages --to USERNAME opens a chat with that person.
 """
@@ -91,7 +91,7 @@ class MainWindow(Gtk.Window):
                        False, 0)
         row.pack_start(sc.mnemonic_button("_Report message", self.on_report),
                        False, False, 0)
-        row.pack_start(sc.mnemonic_button("Open _Talking With Sona",
+        row.pack_start(sc.mnemonic_button("Open _Always Talking With Sona",
                                           self.open_social), False, False, 0)
         right.pack_start(row, False, False, 0)
         paned.pack2(right, True, False)
@@ -287,7 +287,7 @@ class MainWindow(Gtk.Window):
         area.set_border_width(10)
         area.set_spacing(6)
         friends, scroll = sc.make_list("Friends", "No friends yet. Add "
-                                                  "friends in Talking With Sona.")
+                                                  "friends in Always Talking With Sona.")
         friends.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
         friends.set_activate_on_single_click(False)
         scroll.set_min_content_height(200)
@@ -362,7 +362,7 @@ class MainWindow(Gtk.Window):
 
 def main():
     if "--version" in sys.argv:
-        print("Sona Messages 1.2.1")
+        print("Sona Messages 1.2.2")
         return
     to = None
     if "--to" in sys.argv:

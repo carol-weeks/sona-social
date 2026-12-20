@@ -1,4 +1,4 @@
-"""Tests for the Talking With Sona server. Run: python3 tests/test_server.py
+"""Tests for the Always Talking With Sona server. Run: python3 tests/test_server.py
 
 Starts the server on a free port with a temporary database, then tries
 every feature through the API, like the apps do.
@@ -350,7 +350,7 @@ def main():
         "GET", "/api/feed", token=tb)["posts"])
     # web page and safety headers
     with urllib.request.urlopen(BASE + "/") as r:
-        assert b"Talking With Sona" in r.read()
+        assert b"Always Talking With Sona" in r.read()
         assert "default-src 'self'" in r.headers["Content-Security-Policy"]
     try:
         urllib.request.urlopen(BASE + "/../server/sona_social_server.py")

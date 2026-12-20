@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Talking With Sona server: the shared home of Talking With Sona and Sona Messages.
+"""Always Talking With Sona server: the shared home of Always Talking With Sona and Sona Messages.
 
-Talking With Sona
+Always Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 
@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import sona_games  # noqa: E402
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 HERE = os.path.dirname(os.path.realpath(__file__))
 WEB_DIRS = [os.path.join(HERE, "..", "web"),
             os.path.join(HERE, "..", "..", "share", "sona-social", "web")]
@@ -725,7 +725,7 @@ class Handler(BaseHTTPRequestHandler):
         head = parts[0]
 
         if head == "info" and method == "GET":
-            return {"name": "Talking With Sona", "version": VERSION,
+            return {"name": "Always Talking With Sona", "version": VERSION,
                     "reactions": list(REACTIONS),
                     "users": s.one("SELECT COUNT(*) FROM users")[0]}
 
@@ -1674,7 +1674,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Talking With Sona server")
+    p = argparse.ArgumentParser(description="Always Talking With Sona server")
     p.add_argument("--host", default="127.0.0.1",
                    help="address to listen on (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8470)
@@ -1688,7 +1688,7 @@ def main(argv=None):
     os.makedirs(args.data, mode=0o700, exist_ok=True)
     store = Store(os.path.join(args.data, "sona-social.db"))
     httpd = Server((args.host, args.port), store, args.quiet, args.behind_proxy)
-    print(f"Talking With Sona server {VERSION} on http://{args.host}:{args.port}/",
+    print(f"Always Talking With Sona server {VERSION} on http://{args.host}:{args.port}/",
           file=sys.stderr, flush=True)
     try:
         httpd.serve_forever()
