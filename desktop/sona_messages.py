@@ -362,7 +362,7 @@ class MainWindow(Gtk.Window):
 
 def main():
     if "--version" in sys.argv:
-        print("Sona Messages 1.0.0")
+        print("Sona Messages 1.1.0")
         return
     to = None
     if "--to" in sys.argv:

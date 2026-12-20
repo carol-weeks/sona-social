@@ -18,7 +18,7 @@ for _lib in (os.path.join(HERE, "..", "lib", "sona-social"), HERE):
         sys.path.insert(0, _lib)
         break
 import sona_social_client as sc  # noqa: E402
-from sona_social_client import Gtk  # noqa: E402
+from sona_social_client import GLib, Gtk  # noqa: E402
 
 APP = "Sona Social"
 
@@ -34,10 +34,43 @@ def post_text(p, with_author=True):
     vis = "" if p["group"] else (", everyone" if p["visibility"] == "public"
                                  else ", friends")
     n = p["comment_count"]
-    head = f"{p['author']['name']}{where}: " if with_author else ""
-    return (f"{head}{sc.sentence(p['text'])} {sc.ago(p['created'])}{vis}. "
-            f"{react}{mine}. "
+    what = {"music": " shared a song", "reel": " shared a reel"}.get(
+        p.get("kind"), " shared a post" if p.get("shared") else "")
+    head = f"{p['author']['name']}{what}{where}: " if with_author else ""
+    body = sc.sentence(p["text"]) + " " if p["text"] else ""
+    return (f"{head}{body}{media_text(p)}{shared_text(p.get('shared'))}"
+            f"{sc.ago(p['created'])}{vis}. {react}{mine}. "
             f"{n} comment{'s' if n != 1 else ''}.")
+
+
+def media_text(p, label=False):
+    if p.get("kind") == "music":
+        name = p["title"] + (f" by {p['artist']}" if p["artist"] else "")
+        how = "Press Play" if p["media"] else "It is a link: press Open"
+        return f"{'Song: ' if label else ''}{sc.sentence(name)} {how}. "
+    if p.get("kind") == "reel":
+        return f"Video. It shows: {sc.sentence(p['description'])} "
+    return ""
+
+
+def shared_text(orig):
+    if not orig:
+        return ""
+    if orig.get("missing"):
+        return "The shared post is no longer available. "
+    body = sc.sentence(orig["text"]) + " " if orig["text"] else ""
+    return (f"Shared from {orig['author']['name']}: {body}"
+            f"{media_text(orig, label=True)}")
+
+
+def playable(p):
+    """The post whose song or reel would play: the post or what it shares."""
+    if p.get("media"):
+        return p
+    orig = p.get("shared")
+    if orig and not orig.get("missing") and orig.get("media"):
+        return orig
+    return None
 
 
 class PostsPanel(Gtk.Box):
@@ -65,8 +98,8 @@ class PostsPanel(Gtk.Box):
                 self.visibility.set_active_id("friends")
                 self.visibility.get_accessible().set_name("Who can see it")
                 row.pack_start(self.visibility, False, False, 0)
-            row.pack_start(sc.mnemonic_button("_Post", self.on_post), False,
-                           False, 0)
+            row.pack_start(sc.mnemonic_button("P_ublish", self.on_post),
+                           False, False, 0)
             self.pack_start(row, False, False, 0)
         lab = Gtk.Label(label="P_osts", use_underline=True, xalign=0)
         self.list, scroll = sc.make_list("Posts", empty)
@@ -91,6 +124,18 @@ class PostsPanel(Gtk.Box):
                   sc.mnemonic_button("Co_mments", self.on_comments,
                                      "Read and write comments. Enter in "
                                      "the list does the same."),
+                  sc.mnemonic_button("S_hare", self.on_share,
+                                     "Share the chosen post to your own "
+                                     "news feed"),
+                  sc.mnemonic_button("Pl_ay or pause", self.on_play,
+                                     "Play the song or the sound of the "
+                                     "reel in the chosen post"),
+                  sc.mnemonic_button("Stop pla_ying", lambda:
+                                     self.win.player.stop()),
+                  sc.mnemonic_button("Open link or _video", self.on_open,
+                                     "Open a song's link in the web "
+                                     "browser, or a reel in the video "
+                                     "player"),
                   sc.mnemonic_button("_Refresh", self.refresh),
                   sc.mnemonic_button("Older p_osts", self.on_older),
                   sc.mnemonic_button("Rep_ort", self.on_report),
@@ -204,6 +249,77 @@ class PostsPanel(Gtk.Box):
         p = self.chosen()
         if p:
             self.win.report("post", p["id"])
+
+    def on_share(self):
+        p = self.chosen()
+        if not p:
+            return
+        orig = p.get("shared")
+        if not (p["can_share"] or (orig and not orig.get("missing")
+                                   and orig.get("can_share"))):
+            self.win.status("Only posts for everyone can be shared.")
+            return
+        d = Gtk.Dialog(title="Share", transient_for=self.win, modal=True)
+        d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("_Share now", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.OK)
+        area = d.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        about = Gtk.Label(label=post_text(p), xalign=0, selectable=True)
+        about.set_line_wrap(True)
+        area.pack_start(about, False, False, 0)
+        text = sc.labelled(area, "_Say something about it (optional)",
+                           Gtk.Entry(max_length=5000, activates_default=True))
+        vis = Gtk.ComboBoxText()
+        vis.append("friends", "Friends can see it")
+        vis.append("public", "Everyone can see it")
+        vis.set_active_id("friends")
+        sc.labelled(area, "_Who can see your share", vis)
+        d.show_all()
+        text.grab_focus()
+        resp = d.run()
+        body = {"text": text.get_text(), "visibility": vis.get_active_id()}
+        d.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        self.win.client.run("POST", f"posts/{p['id']}/share", body,
+                            lambda o, e: self.win.status(
+                                str(e) if e else "Shared to your news feed."))
+
+    def on_play(self):
+        p = self.chosen()
+        if not p:
+            return
+        m = playable(p)
+        if not m:
+            if (p.get("link") or (p.get("shared") or {}).get("link")):
+                self.win.status("This song is a link. Choose Open link or "
+                                "video.")
+            else:
+                self.win.status("This post has no song or video.")
+            return
+        title = m["title"] or "the reel"
+        self.win.player.play(self.win.client.media_url(m), title)
+
+    def on_open(self):
+        p = self.chosen()
+        if not p:
+            return
+        orig = p.get("shared") if p.get("shared") and \
+            not p["shared"].get("missing") else None
+        for x in (p, orig):
+            if not x:
+                continue
+            if x.get("kind") == "reel" and x.get("media"):
+                sc.open_outside(self.win.client.media_url(x))
+                self.win.status("Opening the reel in the video player.")
+                return
+            if x.get("link"):
+                sc.open_outside(x["link"])
+                self.win.status("Opening the link in the web browser.")
+                return
+        self.win.status("This post has no link or video to open.")
 
     def on_delete(self):
         p = self.chosen()
@@ -321,8 +437,23 @@ class MainWindow(Gtk.Window):
         self.feed = PostsPanel(self, "feed", "_What would you like to share?",
                                empty="Nothing here yet. Add friends or join a "
                                      "group, and their posts show up here.")
+        self.player = sc.Player(lambda t: self.status(t))
         self.add_tab(self.feed, "_News feed", self.feed.refresh)
+        self.add_tab(self.build_create(), "_Create", lambda: None)
         self.add_tab(self.build_friends(), "_Friends", self.load_friends)
+        self.add_tab(self.build_pokes(), "Po_kes", self.load_pokes)
+        self.music = PostsPanel(self, "music", empty="No songs yet. Share "
+                                "the first one with Upload a song.")
+        self.music.pack_start(sc.mnemonic_button(
+            "_Upload a song", lambda: self.go_create("music")), False,
+            False, 0)
+        self.add_tab(self.music, "Mus_ic", self.music.refresh)
+        self.reels = PostsPanel(self, "reels", empty="No reels yet. Share "
+                                "the first one with Upload a reel.")
+        self.reels.pack_start(sc.mnemonic_button(
+            "_Upload a reel", lambda: self.go_create("reel")), False,
+            False, 0)
+        self.add_tab(self.reels, "R_eels", self.reels.refresh)
         self.add_tab(self.build_groups(), "_Groups", self.load_groups)
         self.add_tab(self.build_notes(), "No_tifications", self.load_notes)
         self.add_tab(self.build_profile(), "My _profile", self.load_profile)
@@ -352,12 +483,14 @@ class MainWindow(Gtk.Window):
 
     def on_destroy(self, *_):
         self.live.stopped = True
+        self.player.stop(quiet=True)
         Gtk.main_quit()
 
     def on_news(self, messages, notes):
         mine = self.client.username
         for n in notes:
-            sc.play("notification")
+            kind = n.get("kind") or ""
+            sc.play(kind[6:] if kind.startswith("nudge-") else "notification")
             sc.say(n["text"])
         if any(m["author"]["username"] != mine for m in messages) and \
                 not sc.messages_running():
@@ -370,6 +503,8 @@ class MainWindow(Gtk.Window):
             page = self.book.get_nth_page(self.book.get_current_page())
             if page is self.notes_page:
                 self.load_notes()
+            if page is self.pokes_page:
+                self.load_pokes()
 
     def load_counts(self):
         def done(out, err):
@@ -388,6 +523,14 @@ class MainWindow(Gtk.Window):
                 "_Friends" + (f" ({n} requests)" if n else ""))
         self.client.run("GET", "friends", None, friends)
 
+        def nudges(out, err):
+            if err:
+                return
+            n = len(out["received"])
+            self.pokes_page.tab_label.set_text_with_mnemonic(
+                "Po_kes" + (f" ({n} new)" if n else ""))
+        self.client.run("GET", "nudges", None, nudges)
+
     def report(self, kind, item_id=None, username=None, parent=None):
         reason = sc.ask_text(parent or self, "Report",
                              "_Why are you reporting this? The "
@@ -400,6 +543,277 @@ class MainWindow(Gtk.Window):
                         lambda o, e: self.status(str(e) if e else
                                                  "Thank you. The report was "
                                                  "sent."))
+
+    # ----- create: a post, a song or a reel -----
+    def build_create(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        intro = Gtk.Label(label="What do you want to create?", xalign=0)
+        box.pack_start(intro, False, False, 0)
+        self.c_kind = {}
+        group = None
+        for key, text in (("post", "_Write a post"), ("music", "Share a _song"),
+                          ("reel", "Make a _reel, a short video")):
+            r = Gtk.RadioButton.new_with_mnemonic_from_widget(group, text)
+            group = group or r
+            r.connect("toggled", lambda *_: self.c_update())
+            self.c_kind[key] = r
+            box.pack_start(r, False, False, 0)
+        self.c_parts = {}
+
+        def part(kinds, label, widget):
+            holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            sc.labelled(holder, label, widget)
+            box.pack_start(holder, False, False, 0)
+            self.c_parts.setdefault(kinds, []).append(holder)
+            return widget
+        self.c_title = part("music", "Song _title", Gtk.Entry(max_length=120))
+        self.c_artist = part("music", "Who made or sings it (_optional)",
+                             Gtk.Entry(max_length=120))
+        self.c_file = None
+        self.c_file_button = Gtk.Button.new_with_mnemonic(
+            "_Browse for the file")
+        self.c_file_button.connect("clicked", lambda *_: self.c_choose())
+        self.c_file_label = Gtk.Label(label="No file chosen.", xalign=0)
+        holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        holder.pack_start(self.c_file_button, False, False, 0)
+        holder.pack_start(self.c_file_label, False, False, 0)
+        box.pack_start(holder, False, False, 0)
+        self.c_parts.setdefault("music reel", []).append(holder)
+        self.c_link = part("music", "Or a _link to the song, starting with "
+                           "https:// (optional)", Gtk.Entry(max_length=500))
+        self.c_desc = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.c_desc.set_size_request(-1, 60)
+        self.c_desc.set_accepts_tab(False)
+        self.c_desc.get_accessible().set_name(
+            "Describe what the video shows")
+        part("reel", "_Describe what the video shows, for people who cannot "
+             "see it", self.c_desc)
+        self.c_text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.c_text.set_size_request(-1, 80)
+        self.c_text.set_accepts_tab(False)
+        self.c_text.get_accessible().set_name("What would you like to say?")
+        part("post music reel", "What would you like to _say?", self.c_text)
+        self.c_vis = Gtk.ComboBoxText()
+        self.c_vis.append("friends", "Friends can see it")
+        self.c_vis.append("public", "Everyone can see it")
+        self.c_vis.set_active_id("friends")
+        part("post music reel", "Who can s_ee it", self.c_vis)
+        self.c_note = Gtk.Label(xalign=0)
+        self.c_note.set_line_wrap(True)
+        box.pack_start(self.c_note, False, False, 0)
+        self.c_go = sc.mnemonic_button("S_hare it", self.c_submit)
+        box.pack_start(self.c_go, False, False, 0)
+        GLib.idle_add(lambda: self.c_update() and False)
+        return box
+
+    def c_kind_now(self):
+        return next(k for k, r in self.c_kind.items() if r.get_active())
+
+    def c_update(self):
+        kind = self.c_kind_now()
+        for kinds, holders in self.c_parts.items():
+            for h in holders:
+                h.set_visible(kind in kinds.split())
+        self.c_file = None
+        self.c_file_label.set_text("No file chosen.")
+        self.c_note.set_text({
+            "post": "",
+            "music": "Songs can be MP3, OGG, Opus, WAV, FLAC or M4A, up to "
+                     "30 MB. Only share music you made or may share.",
+            "reel": "Reels can be MP4 or WebM, up to 100 MB."}[kind])
+
+    def go_create(self, kind):
+        self.c_kind[kind].set_active(True)
+        self.book.set_current_page(1)
+        self.c_kind[kind].grab_focus()
+
+    def c_choose(self):
+        kind = self.c_kind_now()
+        d = Gtk.FileChooserDialog(title="Choose the song" if kind == "music"
+                                  else "Choose the video", transient_for=self,
+                                  action=Gtk.FileChooserAction.OPEN)
+        d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("_Choose", Gtk.ResponseType.OK)
+        f = Gtk.FileFilter()
+        exts = ("mp3 ogg opus wav flac m4a" if kind == "music"
+                else "mp4 webm").split()
+        f.set_name("Songs" if kind == "music" else "Videos")
+        for e in exts:
+            f.add_pattern("*." + e)
+            f.add_pattern("*." + e.upper())
+        d.add_filter(f)
+        if d.run() == Gtk.ResponseType.OK:
+            self.c_file = d.get_filename()
+            self.c_file_label.set_text("Chosen: " +
+                                       os.path.basename(self.c_file))
+        d.destroy()
+
+    def c_submit(self):
+        kind = self.c_kind_now()
+        body = {"kind": kind, "text": sc.text_of(self.c_text).strip(),
+                "visibility": self.c_vis.get_active_id()}
+        if kind == "post" and not body["text"]:
+            self.status("Write something first.")
+            self.c_text.grab_focus()
+            return
+        if kind == "music":
+            body.update(title=self.c_title.get_text().strip(),
+                        artist=self.c_artist.get_text().strip(),
+                        link=self.c_link.get_text().strip())
+            if not body["title"]:
+                self.status("Give the song a title.")
+                self.c_title.grab_focus()
+                return
+            if not (self.c_file or body["link"]):
+                self.status("Choose a sound file or type a link.")
+                return
+        if kind == "reel":
+            body["description"] = sc.text_of(self.c_desc).strip()
+            if not self.c_file:
+                self.status("Choose the video file.")
+                return
+            if not body["description"]:
+                self.status("Describe what the video shows.")
+                self.c_desc.grab_focus()
+                return
+
+        def posted(out, err):
+            self.c_go.set_sensitive(True)
+            if err:
+                self.status(str(err))
+                return
+            for w in (self.c_title, self.c_artist, self.c_link):
+                w.set_text("")
+            self.c_text.get_buffer().set_text("")
+            self.c_desc.get_buffer().set_text("")
+            self.c_update()
+            self.status({"post": "Posted.", "music": "Your song is shared.",
+                         "reel": "Your reel is shared."}[kind])
+
+        def uploaded(media, err):
+            if err:
+                self.c_go.set_sensitive(True)
+                self.status(str(err))
+                return
+            body["media"] = media
+            self.client.run("POST", "posts", body, posted)
+
+        self.c_go.set_sensitive(False)
+        if self.c_file:
+            self.status("Uploading. Please wait.")
+            self.client.upload(self.c_file, "audio" if kind == "music"
+                               else "video", uploaded)
+        else:
+            self.client.run("POST", "posts", body, posted)
+
+    # ----- pokes, kisses and hugs -----
+    NUDGES = (("poke", "P_oke"), ("kiss", "_Blow a kiss"), ("hug", "Send a _hug"))
+    SENT_WORDS = {"poke": "You poked", "kiss": "You blew a kiss to",
+                  "hug": "You sent a hug to"}
+
+    def build_pokes(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.pokes_page = box
+        lab = Gtk.Label(label="For _you", use_underline=True, xalign=0)
+        self.got, scroll = sc.make_list(
+            "For you", "Nothing new. When a friend pokes you, blows you a "
+            "kiss or sends you a hug, it shows here.")
+        scroll.set_min_content_height(120)
+        lab.set_mnemonic_widget(self.got)
+        self.got.connect("row-activated", lambda *_: self.on_answer())
+        box.pack_start(lab, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        row = Gtk.Box(spacing=6)
+        row.pack_start(sc.mnemonic_button("_Answer", self.on_answer,
+                                          "Poke back, blow a kiss back or "
+                                          "hug back. Enter in the list does "
+                                          "the same."), False, False, 0)
+        row.pack_start(sc.mnemonic_button("_Dismiss", self.on_dismiss),
+                       False, False, 0)
+        box.pack_start(row, False, False, 0)
+        self.nudge_friend = Gtk.ComboBoxText()
+        sc.labelled(box, "Send one to a friend. _Which friend:",
+                    self.nudge_friend)
+        row = Gtk.Box(spacing=6)
+        for kind, text in self.NUDGES:
+            row.pack_start(sc.mnemonic_button(
+                text, lambda k=kind: self.on_nudge(k)), False, False, 0)
+        box.pack_start(row, False, False, 0)
+        self.sent_label = Gtk.Label(xalign=0, selectable=True)
+        self.sent_label.set_line_wrap(True)
+        box.pack_start(self.sent_label, False, False, 0)
+        return box
+
+    def load_pokes(self):
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            sc.fill(self.got, [(f"{n['person']['name']} {n['words']}. "
+                                f"{sc.ago(n['created'])}. {n['answer']}?", n)
+                               for n in out["received"]])
+            sent = [f"{self.SENT_WORDS[n['kind']]} {n['person']['name']}"
+                    for n in out["sent"]]
+            self.sent_label.set_text(
+                "Waiting for an answer: " + "; ".join(sent) + "."
+                if sent else "Nothing you sent is waiting for an answer.")
+            n = len(out["received"])
+            self.pokes_page.tab_label.set_text_with_mnemonic(
+                "Po_kes" + (f" ({n} new)" if n else ""))
+        self.client.run("GET", "nudges", None, done)
+
+        def friends(out, err):
+            if err:
+                return
+            keep = self.nudge_friend.get_active_id()
+            self.nudge_friend.remove_all()
+            for f in out["friends"]:
+                self.nudge_friend.append(f["username"], f["name"])
+            if keep:
+                self.nudge_friend.set_active_id(keep)
+            if self.nudge_friend.get_active() < 0 and out["friends"]:
+                self.nudge_friend.set_active(0)
+        self.client.run("GET", "friends", None, friends)
+
+    def send_nudge(self, username, name, kind):
+        words = {"poke": f"You poked {name}.",
+                 "kiss": f"You blew {name} a kiss.",
+                 "hug": f"You sent {name} a hug."}[kind]
+
+        def done(_out, err):
+            if err:
+                self.status(str(err))
+                return
+            sc.play(kind)
+            self.status(words)
+            self.load_pokes()
+        self.client.run("POST", "nudges", {"username": username,
+                                           "kind": kind}, done)
+
+    def on_nudge(self, kind):
+        username = self.nudge_friend.get_active_id()
+        if not username:
+            self.status("Choose a friend first. You can do this with "
+                        "friends.")
+            return
+        self.send_nudge(username, self.nudge_friend.get_active_text(), kind)
+
+    def on_answer(self):
+        n = sc.selected(self.got)
+        if not n:
+            self.status("Nothing to answer.")
+            return
+        self.send_nudge(n["person"]["username"], n["person"]["name"],
+                        n["kind"])
+
+    def on_dismiss(self):
+        n = sc.selected(self.got)
+        if not n:
+            return
+        self.client.run("POST", f"nudges/{n['id']}/dismiss", None,
+                        lambda o, e: (self.status(str(e) if e else
+                                                  "Dismissed."),
+                                      self.load_pokes()))
 
     # ----- friends -----
     def build_friends(self):
@@ -772,7 +1186,7 @@ class ProfileDialog(Gtk.Dialog):
 
 def main():
     if "--version" in sys.argv:
-        print("Sona Social 1.0.0")
+        print("Sona Social 1.1.0")
         return
     client = sc.Client()
     while True:

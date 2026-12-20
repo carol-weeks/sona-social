@@ -117,6 +117,92 @@ def ago(seconds):
     return time.strftime("%B %-d, %Y", time.localtime(seconds))
 
 
+# ---------- playing songs and reels ----------
+class Player:
+    """Plays one song or the sound of one reel at a time, with GStreamer.
+    Video is not shown here; "Open in video player" does that."""
+
+    def __init__(self, on_status):
+        self.on_status = on_status
+        self.bin = None
+        self.title = ""
+        try:
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            self.Gst = Gst
+        except (ValueError, ImportError):
+            self.Gst = None
+
+    @property
+    def playing(self):
+        if not self.bin:
+            return False
+        return self.bin.get_state(0)[1] == self.Gst.State.PLAYING
+
+    def play(self, url, title):
+        if self.Gst is None:
+            self.on_status("Playing needs GStreamer, which was not found.")
+            return
+        if self.bin and self.title == title:     # same one: pause or go on
+            Gst = self.Gst
+            if self.playing:
+                self.bin.set_state(Gst.State.PAUSED)
+                self.on_status(f"Paused {title}.")
+            else:
+                self.bin.set_state(Gst.State.PLAYING)
+                self.on_status(f"Playing {title}.")
+            return
+        self.stop(quiet=True)
+        Gst = self.Gst
+        self.bin = Gst.ElementFactory.make("playbin", "player")
+        if self.bin is None:
+            self.on_status("Playing is not possible: GStreamer's playbin is "
+                           "missing.")
+            return
+        sink = Gst.ElementFactory.make("fakesink", "novideo")
+        if sink is not None:
+            self.bin.set_property("video-sink", sink)
+        self.bin.set_property("uri", url)
+        bus = self.bin.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *_: self.finished())
+        bus.connect("message::error", self.failed)
+        self.title = title
+        self.bin.set_state(Gst.State.PLAYING)
+        self.on_status(f"Playing {title}. Press the same button to pause.")
+
+    def finished(self):
+        self.stop(quiet=True)
+        self.on_status("Finished playing.")
+
+    def failed(self, _bus, msg):
+        err, _dbg = msg.parse_error()
+        self.stop(quiet=True)
+        self.on_status(f"It could not be played: {err.message}")
+
+    def stop(self, quiet=False):
+        if self.bin:
+            self.bin.set_state(self.Gst.State.NULL)
+            self.bin.get_bus().remove_signal_watch()
+            self.bin = None
+            self.title = ""
+            if not quiet:
+                self.on_status("Stopped.")
+
+
+def open_outside(url):
+    """Open a link in the web browser, or a reel in a video player."""
+    vlc = shutil.which("vlc")
+    is_media = "/media/" in url
+    cmd = [vlc, url] if (vlc and is_media) else ["xdg-open", url]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
 # ---------- the server ----------
 class ApiError(Exception):
     def __init__(self, message, status=0):
@@ -172,6 +258,36 @@ class Client:
                 out, err = None, e
             GLib.idle_add(lambda: done(out, err) and False)
         threading.Thread(target=work, daemon=True).start()
+
+    def upload(self, path, kind, done):
+        """Upload a song (kind "audio") or a reel's video ("video") in a
+        thread; done(media_name, error) in the main loop."""
+        def work():
+            try:
+                size = os.path.getsize(path)
+                ext = os.path.splitext(path)[1].lstrip(".").lower()
+                with open(path, "rb") as f:
+                    req = urllib.request.Request(
+                        f"{self.server}/api/media?type={kind}&ext="
+                        f"{urllib.parse.quote(ext)}", data=f, method="POST")
+                    req.add_header("Content-Length", str(size))
+                    req.add_header("Authorization", "Bearer " + self.token)
+                    with urllib.request.urlopen(req, timeout=600) as r:
+                        out, err = json.loads(r.read())["media"], None
+            except urllib.error.HTTPError as e:
+                try:
+                    msg = json.loads(e.read()).get("error")
+                except ValueError:
+                    msg = None
+                out, err = None, ApiError(msg or "The upload did not work.")
+            except (OSError, ValueError, KeyError):
+                out, err = None, ApiError("The file could not be uploaded. "
+                                          "Check the connection.")
+            GLib.idle_add(lambda: done(out, err) and False)
+        threading.Thread(target=work, daemon=True).start()
+
+    def media_url(self, post):
+        return self.server + post["media"] if post.get("media") else None
 
     def signed_in(self, result):
         self.settings.update(token=result["token"], username=result["username"])

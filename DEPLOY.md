@@ -35,12 +35,26 @@ the `-wal` file next to it) like any SQLite database.
 
 and in nginx:
 
+    location /api/media {
+        proxy_pass http://127.0.0.1:8470;
+        client_max_body_size 100m;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+    }
     location / {
         proxy_pass http://127.0.0.1:8470;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_read_timeout 60s;
         client_max_body_size 100k;
     }
+
+## Songs and reels
+
+Uploaded files are kept in `media/` next to the database. Back it up
+too. Songs can be up to 30 MB and reels up to 100 MB, so with nginx set
+`client_max_body_size 100m;` for `/api/media` (the NixOS module does).
+The files are served at `/media/NAME` with long random names and no
+sign-in, because audio and video players cannot send one.
 
 ## The first account
 

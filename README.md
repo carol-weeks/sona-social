@@ -26,6 +26,22 @@ There are three parts:
 - **Groups:** start a group, join and leave, post in a group.
 - **Notifications:** friend requests, reactions, comments. They are
   spoken and have a sound when they arrive.
+- **Create:** one place to write a post, share a song or make a reel.
+- **Share:** share a post to your own news feed, with a few words of
+  your own. Posts for everyone can be shared by anyone; posts for
+  friends only by the person who wrote them.
+- **Pokes:** poke a friend, blow them a kiss or send them a hug. They
+  hear it with its own sound and can answer with one back. Like on
+  other social networks, you can send one of each kind, then wait until
+  your friend answers.
+- **Music:** songs from you, your friends, and songs shared with
+  everyone. A song is a sound file (MP3, OGG, Opus, WAV, FLAC or M4A, up
+  to 30 MB) or a link. Only share music you made or may share. The
+  desktop app plays it with Play or pause and Stop playing.
+- **Reels:** short videos (MP4 or WebM, up to 100 MB). Every reel must
+  say what the video shows, so people who cannot see it know. The
+  desktop app plays the sound of a reel; Open link or video opens it in
+  the video player.
 - **My profile:** your name, where you live and a few words about you.
 - **Reports:** report a post, comment, message or person. The first
   account made on a server is its administrator and sees the reports
@@ -74,7 +90,8 @@ can put it there.
 
 ## Sounds
 
-The three sounds (new message, message sent, notification) are original
+The six sounds (new message, message sent, notification, poke, kiss
+and hug) are original
 chimes made by `tools/make_sounds.py`. They are 24-bit, 48,000 Hz,
 stereo WAV files.
 

@@ -43,3 +43,13 @@ ol.chat { list-style: none; padding: 0; max-height: 60vh; overflow-y: auto; }
 ol.chat li { padding: .35rem .5rem; border-radius: .4rem; margin: .2rem 0; background: var(--bg); }
 ol.chat li.mine { background: color-mix(in srgb, var(--accent) 15%, var(--card)); }
 footer { text-align: center; color: var(--muted); font-size: .9rem; padding: 1rem; }
+fieldset { border: 1px solid var(--line); border-radius: .4rem; margin: .5rem 0; }
+legend { font-weight: 600; }
+label.choice { font-weight: normal; display: block; }
+label.choice input, label input[type=checkbox] { width: auto; }
+.media audio, .media video { width: 100%; margin: .3rem 0; }
+.media video { max-height: 70vh; background: #000; }
+.song { font-weight: 600; margin: .3rem 0; }
+.description { color: var(--muted); }
+section.shared { border-left: 4px solid var(--accent); border-radius: 0 .4rem .4rem 0; margin: .5rem 0; }
+.share-form { margin-top: .5rem; }

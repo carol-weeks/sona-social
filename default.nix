@@ -5,10 +5,12 @@
 let py = pkgs.python3.withPackages (p: [ p.pygobject3 ]);
 in pkgs.stdenv.mkDerivation {
   pname = "sona-social";
-  version = "1.0.0";
+  version = "1.1.0";
   src = pkgs.lib.cleanSource ./.;
   nativeBuildInputs = [ pkgs.wrapGAppsHook3 pkgs.gobject-introspection ];
-  buildInputs = [ pkgs.gtk3 py ];
+  # GStreamer plays songs and the sound of reels in the desktop app.
+  buildInputs = [ pkgs.gtk3 py ] ++ (with pkgs.gst_all_1; [
+    gstreamer gst-plugins-base gst-plugins-good gst-libav ]);
   dontBuild = true;
   doCheck = true;
   checkPhase = ''
@@ -38,7 +40,7 @@ in pkgs.stdenv.mkDerivation {
       rm $out/bin/$f
       makeWrapper $out/lib/sona-social/''${f//-/_}.py $out/bin/$f \
         "''${gappsWrapperArgs[@]}" \
-        --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.speechd pkgs.pipewire pkgs.util-linux ]}
+        --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.speechd pkgs.pipewire pkgs.util-linux pkgs.xdg-utils ]}
     done
   '';
   meta = {

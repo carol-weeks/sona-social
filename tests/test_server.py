@@ -166,6 +166,94 @@ def main():
     call("DELETE", f"/api/posts/{p2['id']}", token=ta)
     call("DELETE", "/api/admin/users/sam", token=ta)
     call("GET", "/api/users/sam", token=ta, expect=404)
+    # pokes, kisses and hugs (Josh and Carol are friends; Sam is not)
+    call("POST", "/api/nudges", {"username": "josh", "kind": "poke"}, ta)
+    call("POST", "/api/nudges", {"username": "josh", "kind": "poke"}, ta,
+         expect=409)
+    call("POST", "/api/nudges", {"username": "josh", "kind": "hug"}, ta)
+    td = call("POST", "/api/signup", {"username": "dana", "name": "Dana",
+                                      "password": "goodpass4"})["token"]
+    call("POST", "/api/nudges", {"username": "dana", "kind": "kiss"}, ta,
+         expect=403)
+    call("POST", "/api/nudges", {"username": "josh", "kind": "slap"}, ta,
+         expect=400)
+    n = call("GET", "/api/nudges", token=tb)
+    assert sorted(x["kind"] for x in n["received"]) == ["hug", "poke"], n
+    assert n["received"][0]["answer"] in ("Poke back", "Hug back")
+    notes = call("GET", "/api/notifications", token=tb)["notifications"]
+    assert notes[0]["kind"] == "nudge-hug" and notes[0]["text"] == \
+        "Carol W sent you a hug.", notes[0]
+    call("POST", "/api/nudges", {"username": "carol", "kind": "poke"}, tb)
+    n = call("GET", "/api/nudges", token=tb)
+    assert [x["kind"] for x in n["received"]] == ["hug"]
+    assert [x["kind"] for x in n["sent"]] == ["poke"]
+    call("POST", "/api/nudges", {"username": "josh", "kind": "poke"}, ta)
+    call("POST", f"/api/nudges/{n['received'][0]['id']}/dismiss", token=tb)
+    assert [x["kind"] for x in call("GET", "/api/nudges", token=tb)["received"]] == ["poke"]
+    # sharing
+    pub = call("POST", "/api/posts", {"text": "Share me",
+                                      "visibility": "public"}, tb)
+    sh = call("POST", f"/api/posts/{pub['id']}/share", {"text": "Look!"}, ta)
+    assert sh["shared"]["text"] == "Share me" and sh["text"] == "Look!"
+    sh2 = call("POST", f"/api/posts/{sh['id']}/share", {}, tb)
+    assert sh2["shared"]["id"] == pub["id"]
+    priv = call("POST", "/api/posts", {"text": "Friends only"}, tb)
+    call("POST", f"/api/posts/{priv['id']}/share", {}, ta, expect=403)
+    assert call("GET", f"/api/posts/{pub['id']}", token=ta)["share_count"] == 2
+    # uploads, music and reels
+    def upload(kind, ext, data, expect=200):
+        req = urllib.request.Request(f"{BASE}/api/media?type={kind}&ext={ext}",
+                                     data=data, method="POST")
+        req.add_header("Authorization", "Bearer " + ta)
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            assert e.code == expect, (e.code, e.read())
+            return e.code, None
+    wav = b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(5000)
+    code, up = upload("audio", "wav", wav)
+    assert code == 200
+    upload("audio", "wav", b"not really a wav file", expect=400)
+    upload("audio", "exe", wav, expect=400)
+    upload("video", "wav", wav, expect=400)
+    call("POST", "/api/posts", {"kind": "music"}, ta, expect=400)
+    song = call("POST", "/api/posts", {"kind": "music", "title": "My Song",
+                                       "artist": "Carol", "media": up["media"],
+                                       "visibility": "public"}, ta)
+    assert song["media"].startswith("/media/") and song["media_type"] == "audio/wav"
+    call("POST", "/api/posts", {"kind": "music", "title": "Again",
+                                "media": up["media"]}, ta, expect=400)
+    linked = call("POST", "/api/posts", {"kind": "music", "title": "Link",
+                                         "link": "https://example.org/x"}, ta)
+    call("POST", "/api/posts", {"kind": "music", "title": "Bad",
+                                "link": "javascript:alert(1)"}, ta, expect=400)
+    music = call("GET", "/api/music", token=td)["posts"]
+    assert [p["id"] for p in music] == [song["id"]]      # dana: public only
+    assert [p["id"] for p in call("GET", "/api/music", token=tb)["posts"]] \
+        == [linked["id"], song["id"]]
+    with urllib.request.urlopen(BASE + song["media"]) as r:
+        assert r.read() == wav and r.headers["Accept-Ranges"] == "bytes"
+    req = urllib.request.Request(BASE + song["media"],
+                                 headers={"Range": "bytes=4-11"})
+    with urllib.request.urlopen(req) as r:
+        assert r.status == 206 and r.read() == b"\x24\x00\x00\x00WAVE"
+    webm = b"\x1a\x45\xdf\xa3" + bytes(3000)
+    code, vid = upload("video", "webm", webm)
+    call("POST", "/api/posts", {"kind": "reel", "media": vid["media"]}, ta,
+         expect=400)                                       # no description
+    reel = call("POST", "/api/posts", {"kind": "reel", "media": vid["media"],
+                                       "text": "Snow!",
+                                       "description": "Snow falls on a "
+                                       "red car.", "visibility": "public"}, ta)
+    assert call("GET", "/api/reels", token=tb)["posts"][0]["description"] \
+        .startswith("Snow falls")
+    call("DELETE", f"/api/posts/{reel['id']}", token=ta)
+    try:
+        urllib.request.urlopen(BASE + reel["media"])
+        raise AssertionError("deleted reel still served")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
     # web page and safety headers
     with urllib.request.urlopen(BASE + "/") as r:
         assert b"Sona Social" in r.read()
