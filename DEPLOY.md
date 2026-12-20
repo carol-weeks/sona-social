@@ -66,6 +66,37 @@ account yourself before you tell anyone the address. The administrator
 sees reports on the web page under Reports, and can remove posts,
 comments, messages and accounts.
 
+## Sign in with Google, Facebook or Apple
+
+These buttons stay hidden until the server has keys. Put them in
+`oauth.json` in the data folder (`/var/lib/sona-social/oauth.json`),
+readable only by the server. Leave out any company you do not use.
+
+    {
+      "public_url": "https://social.sonalinux.com",
+      "google": {"client_id": "...", "client_secret": "..."},
+      "facebook": {"client_id": "APP ID", "client_secret": "APP SECRET"},
+      "apple": {"client_id": "SERVICES ID", "team_id": "...",
+                "key_id": "...", "private_key_file": "/var/lib/sona-social/apple.p8"}
+    }
+
+The address to give each company (the redirect or callback address) is
+`https://social.sonalinux.com/auth/google/callback`, and the same with
+`facebook` or `apple` in place of `google`.
+
+- Google: free. Google Cloud Console, APIs and Services, Credentials,
+  OAuth client ID, type Web application.
+- Facebook: free. developers.facebook.com, create an app with Facebook
+  Login. Facebook asks for a privacy policy address and reviews the app
+  before anyone else can use it.
+- Apple: needs a paid Apple Developer account (99 dollars a year).
+  Make a Services ID with Sign in with Apple, and a key; the key file
+  (.p8) goes where `private_key_file` says.
+
+Restart the server after changing `oauth.json`. Only the person's name
+and the company's account number are kept, never their email or
+password.
+
 ## Pointing the apps at it
 
 In the desktop apps, the sign-in window has a Server address box: type

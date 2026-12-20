@@ -7,6 +7,7 @@ License: GNU Affero General Public License, version 3 (AGPL-3.0).
 """
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import threading
@@ -472,9 +473,14 @@ class SignIn(Gtk.Dialog):
                                          activates_default=True))
         self.server.get_accessible().set_description(
             "Leave it as it is to use Always Talking With Sona on this computer")
+        self.others = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.others.set_no_show_all(True)
+        area.pack_start(self.others, False, False, 0)
         self.status = Gtk.Label(xalign=0, selectable=True)
         self.status.set_line_wrap(True)
         area.pack_start(self.status, False, False, 0)
+        self.server.connect("focus-out-event", lambda *_: self.find_others())
+        self.polling = None
         self.go = self.add_button("_Sign in", Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
         self.mode_in.connect("toggled", self.on_mode)
@@ -482,7 +488,74 @@ class SignIn(Gtk.Dialog):
         self.done = False
         self.show_all()
         self.on_mode()
+        self.find_others()
         (self.password if client.username else self.user).grab_focus()
+
+    def find_others(self):
+        """Ask the server which other sign-ins it offers, and show them."""
+        server = self.server.get_text().strip().rstrip("/") or LOCAL
+        if not server.startswith(("http://", "https://")):
+            server = "https://" + server
+
+        def work():
+            self.client.settings["server"] = server
+            self.client.ensure_local_server()
+            try:
+                info = self.client.call("GET", "info", timeout=8)
+            except ApiError:
+                info = {}
+            GLib.idle_add(lambda: self.show_others(
+                info.get("sign_in_with") or []) and False)
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_others(self, providers):
+        for child in self.others.get_children():
+            child.destroy()
+        if not providers:
+            self.others.hide()
+            return
+        label = Gtk.Label(label="Or sign in with another account. Your web "
+                                "browser opens; sign in there, then come "
+                                "back here.", xalign=0)
+        label.set_line_wrap(True)
+        self.others.pack_start(label, False, False, 0)
+        for p in providers:
+            b = Gtk.Button(label=f"Sign in with {p['name']}")
+            b.connect("clicked", lambda _b, pid=p["id"], n=p["name"]:
+                      self.sign_in_with(pid, n))
+            self.others.pack_start(b, False, False, 0)
+        self.others.show_all()
+        self.others.show()
+
+    def sign_in_with(self, provider, name):
+        poll = secrets.token_urlsafe(32)
+        url = (f"{self.client.server}/auth/{provider}/start?" +
+               urllib.parse.urlencode({"app": "desktop", "poll": poll}))
+        open_outside(url)
+        self.status.set_text(f"Your web browser opened {name}. Sign in "
+                             "there, then come back here. Waiting.")
+        say(f"Your web browser opened {name}. Sign in there, then come back "
+            "here.", "important")
+        self.polling = poll
+        started = time.time()
+
+        def work():
+            while self.polling == poll and time.time() - started < 600:
+                try:
+                    out = self.client.call("POST", "auth/poll", {"id": poll})
+                except ApiError as e:
+                    GLib.idle_add(lambda e=e: self.finished(None, e) and
+                                  False)
+                    return
+                if not out.get("waiting"):
+                    GLib.idle_add(lambda o=out: self.finished(o, None) and
+                                  False)
+                    return
+                time.sleep(2)
+            if self.polling == poll:
+                GLib.idle_add(lambda: self.status.set_text(
+                    "The sign-in took too long. Try again.") and False)
+        threading.Thread(target=work, daemon=True).start()
 
     def on_mode(self, *_):
         new = self.mode_new.get_active()
@@ -519,12 +592,13 @@ class SignIn(Gtk.Dialog):
 
     def finished(self, out, err):
         self.go.set_sensitive(True)
+        self.polling = None
         if err:
             self.status.set_text(str(err))
             say(str(err), "important")
             return
         self.client.signed_in(out)
-        if self.mode_new.get_active():
+        if self.mode_new.get_active() or out.get("new"):
             self.client.settings["new_account"] = True
             self.client.save()
         self.done = True

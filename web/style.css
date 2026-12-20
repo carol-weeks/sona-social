@@ -67,3 +67,4 @@ fieldset.mk-question, fieldset.mk-result { margin: .8rem 0; }
 .mk-answer label { font-weight: normal; }
 .mk-answer select { width: auto; }
 .skip-link { display: inline-block; margin: .6rem 0 0 .5rem; }
+.sr-note { font-size: .85em; }

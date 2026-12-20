@@ -2,10 +2,10 @@
 # Messages desktop apps.
 # Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
 { pkgs ? import <nixpkgs> {} }:
-let py = pkgs.python3.withPackages (p: [ p.pygobject3 ]);
+let py = pkgs.python3.withPackages (p: [ p.pygobject3 p.cryptography ]);
 in pkgs.stdenv.mkDerivation {
   pname = "sona-social";
-  version = "1.2.2";
+  version = "1.3.0";
   src = pkgs.lib.cleanSource ./.;
   nativeBuildInputs = [ pkgs.wrapGAppsHook3 pkgs.gobject-introspection ];
   # GStreamer plays songs and the sound of reels in the desktop app.
@@ -14,13 +14,15 @@ in pkgs.stdenv.mkDerivation {
   dontBuild = true;
   doCheck = true;
   checkPhase = ''
-    ${pkgs.python3}/bin/python3 tests/test_server.py
+    ${py}/bin/python3 tests/test_server.py
+    ${py}/bin/python3 tests/test_oauth.py
   '';
   installPhase = ''
     lib=$out/lib/sona-social
     install -Dm644 desktop/sona_social_client.py $lib/sona_social_client.py
     install -Dm755 server/sona_social_server.py $lib/sona_social_server.py
     install -Dm644 server/sona_games.py $lib/sona_games.py
+    install -Dm644 server/sona_oauth.py $lib/sona_oauth.py
     install -Dm644 desktop/sona_social_games.py $lib/sona_social_games.py
     install -Dm755 desktop/sona_social.py $lib/sona_social.py
     install -Dm755 desktop/sona_messages.py $lib/sona_messages.py
