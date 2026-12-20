@@ -33,8 +33,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import sona_games  # noqa: E402
+import sona_oauth  # noqa: E402
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 WEB_DIRS = [os.path.join(HERE, "..", "web"),
             os.path.join(HERE, "..", "..", "share", "sona-social", "web")]
@@ -144,6 +145,19 @@ CREATE TABLE IF NOT EXISTS game_sessions (
 CREATE TABLE IF NOT EXISTS game_scores (
   user_id INTEGER NOT NULL, game TEXT NOT NULL, score INTEGER NOT NULL,
   total INTEGER, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS external_logins (
+  provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL,
+  created REAL NOT NULL, PRIMARY KEY (provider, subject));
+CREATE TABLE IF NOT EXISTS auth_states (
+  state TEXT PRIMARY KEY, provider TEXT NOT NULL, verifier TEXT NOT NULL,
+  nonce TEXT NOT NULL, app TEXT NOT NULL, poll TEXT NOT NULL DEFAULT '',
+  link_user INTEGER, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS auth_results (
+  id TEXT PRIMARY KEY, token TEXT NOT NULL DEFAULT '',
+  user_id INTEGER, is_new INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '', created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS link_tickets (
+  ticket TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS posts_user ON posts(user_id, id);
 CREATE INDEX IF NOT EXISTS posts_group ON posts(group_id, id);
 CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
@@ -541,6 +555,9 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         try:
+            if path.startswith("/auth/"):
+                self.auth_page(method, path, query)
+                return
             if not path.startswith("/api/"):
                 if method != "GET":
                     raise ApiError(405, "Not allowed.")
@@ -727,7 +744,30 @@ class Handler(BaseHTTPRequestHandler):
         if head == "info" and method == "GET":
             return {"name": "Always Talking With Sona", "version": VERSION,
                     "reactions": list(REACTIONS),
-                    "users": s.one("SELECT COUNT(*) FROM users")[0]}
+                    "users": s.one("SELECT COUNT(*) FROM users")[0],
+                    "sign_in_with": self.server.oauth.enabled()}
+
+        if head == "auth" and parts[1:] in (["redeem"], ["poll"]) and \
+                method == "POST":
+            b = self.body()
+            key = b.get("code") if parts[1] == "redeem" else b.get("id")
+            if not isinstance(key, str) or not key:
+                raise ApiError(400, "Which sign-in?")
+            s.run("DELETE FROM auth_results WHERE created<?",
+                  (time.time() - 600,))
+            row = s.one("SELECT * FROM auth_results WHERE id=?", (key,))
+            if not row:
+                if parts[1] == "poll":
+                    return {"waiting": True}
+                raise ApiError(400, "That sign-in has expired. Try again.")
+            s.run("DELETE FROM auth_results WHERE id=?", (key,))
+            s.commit()
+            if row["error"]:
+                raise ApiError(400, row["error"])
+            u = s.user_by_id(row["user_id"])
+            return {"token": row["token"], "username": u["username"],
+                    "name": u["name"], "is_admin": bool(u["is_admin"]),
+                    "new": bool(row["is_new"])}
 
         if head == "signup" and method == "POST":
             b = self.body()
@@ -761,6 +801,58 @@ class Handler(BaseHTTPRequestHandler):
             return self.new_session(row["id"])
 
         me = self.me()
+
+        if head == "auth" and parts[1:] == ["link-ticket"] and method == "POST":
+            b = self.body()
+            provider = b.get("provider")
+            self.body_app = b.get("app")
+            if provider not in self.server.oauth.providers:
+                raise ApiError(400, "That sign-in is not set up on this "
+                                    "server.")
+            ticket = sona_oauth.new_ticket()
+            s.run("DELETE FROM link_tickets WHERE created<?",
+                  (time.time() - 600,))
+            s.run("INSERT INTO link_tickets VALUES (?,?,?)",
+                  (ticket, me, time.time()))
+            s.commit()
+            app = "desktop" if self.body_app == "desktop" else "web"
+            return {"url": f"/auth/{provider}/start?app={app}&link={ticket}"}
+
+        if head == "me" and parts[1:] == ["logins"] and method == "GET":
+            row = s.user_by_id(me)
+            linked = [r["provider"] for r in s.q(
+                "SELECT provider FROM external_logins WHERE user_id=?", (me,))]
+            return {"linked": [{"id": p, "name": sona_oauth.NAMES[p]}
+                               for p in linked if p in sona_oauth.NAMES],
+                    "available": self.server.oauth.enabled(),
+                    "has_password": bool(row["pw_salt"])}
+
+        if head == "me" and len(parts) == 3 and parts[1] == "logins" and \
+                method == "DELETE":
+            row = s.user_by_id(me)
+            n = s.one("SELECT COUNT(*) FROM external_logins WHERE user_id=?",
+                      (me,))[0]
+            if not row["pw_salt"] and n <= 1:
+                raise ApiError(400, "This is the only way you sign in, so it "
+                                    "cannot be removed.")
+            s.run("DELETE FROM external_logins WHERE user_id=? AND provider=?",
+                  (me, parts[2]))
+            s.commit()
+            return {"ok": True}
+
+        if head == "me" and len(parts) == 1 and method == "DELETE":
+            b = self.body()
+            row = s.user_by_id(me)
+            if row["pw_salt"]:
+                if not hmac.compare_digest(row["pw_hash"], hash_password(
+                        str(b.get("password", "")), row["pw_salt"])):
+                    raise ApiError(403, "The password is wrong. Your account "
+                                        "was not deleted.")
+            elif b.get("confirm") != "DELETE":
+                raise ApiError(400, "Type DELETE to confirm.")
+            remove_user(s, me)
+            s.commit()
+            return {"ok": True}
 
         if head == "logout" and method == "POST":
             s.run("DELETE FROM sessions WHERE token_hash=?", (token_hash(
@@ -1548,6 +1640,164 @@ class Handler(BaseHTTPRequestHandler):
                 b, "description", MAX_DESCRIPTION)
         return out
 
+    # ---------- signing in with Google, Facebook or Apple ----------
+    def send_page(self, status, body, location=None):
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.common_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def auth_page(self, method, path, query):
+        parts = path.strip("/").split("/")
+        flow = self.server.oauth
+        if len(parts) != 3 or parts[1] not in sona_oauth.NAMES:
+            raise ApiError(404, "Not found.")
+        provider, step = parts[1], parts[2]
+        name = sona_oauth.NAMES[provider]
+        s = self.store
+        if step == "start" and method == "GET":
+            app = query.get("app", "web")
+            poll = query.get("poll", "")
+            link_user = None
+            if app == "desktop" and not query.get("link") and \
+                    not sona_oauth.valid_poll_id(poll):
+                raise ApiError(400, "Not allowed.")
+            if app not in ("web", "desktop"):
+                raise ApiError(400, "Not allowed.")
+            try:
+                state, verifier, nonce, url = flow.start(provider)
+            except sona_oauth.OAuthError as e:
+                self.send_page(400, sona_oauth.page("Sign-in is not "
+                                                    "available", str(e), "/"))
+                return
+            with s.lock:
+                if query.get("link"):
+                    row = s.one("SELECT * FROM link_tickets WHERE ticket=? "
+                                "AND created>?", (query["link"],
+                                                  time.time() - 600))
+                    if not row:
+                        raise ApiError(400, "That link has expired. Try "
+                                            "again from Settings.")
+                    s.run("DELETE FROM link_tickets WHERE ticket=?",
+                          (query["link"],))
+                    link_user = row["user_id"]
+                s.run("DELETE FROM auth_states WHERE created<?",
+                      (time.time() - 900,))
+                s.run("INSERT INTO auth_states VALUES (?,?,?,?,?,?,?,?)",
+                      (state, provider, verifier, nonce, app, poll,
+                       link_user, time.time()))
+                s.commit()
+            self.send_page(302, b"", url)
+            return
+        if step != "callback":
+            raise ApiError(404, "Not found.")
+        if method == "POST":            # Apple sends the answer as a form
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 64 * 1024:
+                raise ApiError(413, "Too much.")
+            form = {k: v[-1] for k, v in parse_qs(
+                self.rfile.read(length).decode(errors="replace")).items()}
+        elif method == "GET":
+            form = query
+        else:
+            raise ApiError(405, "Not allowed.")
+        with s.lock:
+            st = s.one("SELECT * FROM auth_states WHERE state=? AND "
+                       "provider=? AND created>?",
+                       (form.get("state", ""), provider, time.time() - 900))
+            if st:
+                s.run("DELETE FROM auth_states WHERE state=?", (st["state"],))
+                s.commit()
+        if not st:
+            self.send_page(400, sona_oauth.page(
+                "This sign-in has expired", f"Please start the sign-in with "
+                f"{name} again.", "/"))
+            return
+        error = ""
+        sub = who = None
+        if form.get("error"):
+            error = f"Signing in with {name} was cancelled."
+        else:
+            try:
+                sub, who = flow.finish(provider, form.get("code"),
+                                       st["verifier"], st["nonce"],
+                                       form.get("user"))
+            except sona_oauth.OAuthError as e:
+                error = f"Signing in with {name} did not work: {e}."
+        with s.lock:
+            uid, is_new = None, False
+            if not error:
+                found = s.one("SELECT user_id FROM external_logins WHERE "
+                              "provider=? AND subject=?", (provider, sub))
+                if st["link_user"]:
+                    if found and found[0] != st["link_user"]:
+                        error = (f"That {name} account is already used by "
+                                 "another account here.")
+                    else:
+                        s.run("INSERT OR IGNORE INTO external_logins VALUES "
+                              "(?,?,?,?)", (provider, sub, st["link_user"],
+                                            time.time()))
+                        s.commit()
+                        if st["app"] == "desktop":
+                            self.send_page(200, sona_oauth.page(
+                                f"{name} is connected", f"You can now sign "
+                                f"in to Always Talking With Sona with {name}"
+                                ". Go back to the app; you can close this "
+                                "browser tab."))
+                        else:
+                            self.send_page(302, b"", f"/#/settings/linked-"
+                                                     f"{provider}")
+                        return
+                elif found:
+                    uid = found[0]
+                else:
+                    uid = self.new_external_user(provider, sub, who)
+                    is_new = True
+            token = ""
+            if uid:
+                token = secrets.token_urlsafe(32)
+                s.run("INSERT INTO sessions VALUES (?,?,?)",
+                      (token_hash(token), uid, time.time()))
+            key = st["poll"] if st["app"] == "desktop" else \
+                secrets.token_urlsafe(24)
+            s.run("INSERT OR REPLACE INTO auth_results VALUES (?,?,?,?,?,?)",
+                  (key, token, uid, 1 if is_new else 0, error, time.time()))
+            s.commit()
+        if st["app"] == "desktop":
+            if error:
+                self.send_page(400, sona_oauth.page("Sign-in did not work",
+                                                    error))
+            else:
+                self.send_page(200, sona_oauth.page(
+                    "You are signed in", "Go back to Always Talking With "
+                    "Sona. You can close this browser tab."))
+            return
+        self.send_page(302, b"", f"/#/oauth/{key}")
+
+    def new_external_user(self, provider, sub, who):
+        s = self.store
+        name = (who or "").strip()[:MAX_NAME] or "New friend"
+        base = re.sub(r"[^a-z0-9_.]", "", name.lower().replace(" ", "."))
+        base = base.strip(".")[:24] or provider
+        if len(base) < 3:
+            base = (base + "friend")[:24]
+        username = base
+        while s.one("SELECT 1 FROM users WHERE username=?", (username,)):
+            username = f"{base}{secrets.randbelow(9000) + 1000}"
+        first = s.one("SELECT COUNT(*) FROM users")[0] == 0
+        uid = s.run("INSERT INTO users (username, name, pw_hash, pw_salt, "
+                    "is_admin, created) VALUES (?,?,?,?,?,?)",
+                    (username, name, secrets.token_bytes(32), b"",
+                     1 if first else 0, time.time()))
+        s.run("INSERT INTO external_logins VALUES (?,?,?,?)",
+              (provider, sub, uid, time.time()))
+        return uid
+
     def new_session(self, uid):
         token = secrets.token_urlsafe(32)
         self.store.run("INSERT INTO sessions VALUES (?,?,?)",
@@ -1626,6 +1876,8 @@ def remove_user(s, uid):
             "DELETE FROM blocks WHERE blocker=? OR blocked=?",
             "DELETE FROM notifications WHERE user_id=?",
             "DELETE FROM sessions WHERE user_id=?",
+            "DELETE FROM external_logins WHERE user_id=?",
+            "DELETE FROM link_tickets WHERE user_id=?",
             "DELETE FROM users WHERE id=?"):
         s.run(sql, (uid,) * sql.count("?"))
 
@@ -1659,9 +1911,11 @@ def looks_like(ext, head):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, addr, store, quiet=False, behind_proxy=False):
+    def __init__(self, addr, store, quiet=False, behind_proxy=False,
+                 oauth=None):
         super().__init__(addr, Handler)
         self.store = store
+        self.oauth = oauth or sona_oauth.Flow({}, "")
         self.quiet = quiet
         self.behind_proxy = behind_proxy
 
@@ -1684,10 +1938,20 @@ def main(argv=None):
     p.add_argument("--behind-proxy", action="store_true",
                    help="trust X-Forwarded-For (when behind nginx)")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--oauth-config", help="keys for signing in with Google, "
+                   "Facebook or Apple (default: oauth.json in the data "
+                   "folder; see DEPLOY.md)")
     args = p.parse_args(argv)
     os.makedirs(args.data, mode=0o700, exist_ok=True)
     store = Store(os.path.join(args.data, "sona-social.db"))
-    httpd = Server((args.host, args.port), store, args.quiet, args.behind_proxy)
+    providers, public = sona_oauth.load_config(
+        args.oauth_config or os.path.join(args.data, "oauth.json"))
+    httpd = Server((args.host, args.port), store, args.quiet, args.behind_proxy,
+                   sona_oauth.Flow(providers, public))
+    if providers:
+        print("Sign in with: " + ", ".join(sona_oauth.NAMES[p]
+                                           for p in providers),
+              file=sys.stderr, flush=True)
     print(f"Always Talking With Sona server {VERSION} on http://{args.host}:{args.port}/",
           file=sys.stderr, flush=True)
     try:

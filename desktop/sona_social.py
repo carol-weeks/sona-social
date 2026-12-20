@@ -1318,10 +1318,127 @@ class MainWindow(Gtk.Window):
                                           sc.open_messages), False, False, 0)
         box.pack_start(sc.mnemonic_button("Sign _out", self.on_sign_out),
                        False, False, 0)
+        box.pack_start(sc.mnemonic_button(
+            "Open _Facebook", lambda: (sc.open_outside(
+                "https://www.facebook.com/"), self.status(
+                "Opening Facebook in your web browser.")),
+            "Opens your Facebook account in the web browser. Facebook does "
+            "not let other apps show your Facebook news feed or messages."),
+            False, False, 0)
+        box.pack_start(sc.mnemonic_button(
+            "Connect Google, Facebook or Apple", self.on_connect_logins),
+            False, False, 0)
+        box.pack_start(sc.mnemonic_button("Delete my account",
+                                          self.on_delete_account),
+                       False, False, 0)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.add(box)
         return scroll
+
+    def on_connect_logins(self):
+        try:
+            info = self.client.call("GET", "me/logins")
+        except sc.ApiError as e:
+            self.status(str(e))
+            return
+        linked = [p["id"] for p in info["linked"]]
+        d = Gtk.Dialog(title="Connected sign-ins", transient_for=self,
+                       modal=True)
+        d.add_button("_Close", Gtk.ResponseType.CLOSE)
+        area = d.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        if not info["available"]:
+            text = ("Signing in with Google, Facebook or Apple is not set up "
+                    "on this server yet.")
+        elif linked:
+            text = "Connected: " + ", ".join(p["name"] for p in
+                                             info["linked"]) + "."
+        else:
+            text = "Nothing is connected yet."
+        lab = Gtk.Label(label=text, xalign=0)
+        lab.set_line_wrap(True)
+        area.pack_start(lab, False, False, 0)
+        first = None
+
+        def connect(pid, name):
+            try:
+                t = self.client.call("POST", "auth/link-ticket",
+                                     {"provider": pid, "app": "desktop"})
+            except sc.ApiError as e:
+                self.status(str(e))
+                return
+            sc.open_outside(self.client.server + t["url"])
+            d.response(Gtk.ResponseType.CLOSE)
+            self.status(f"Your web browser opened {name}. Sign in there to "
+                        "connect it.")
+
+        def disconnect(pid, name):
+            try:
+                self.client.call("DELETE", f"me/logins/{pid}")
+                self.status(f"{name} is disconnected.")
+            except sc.ApiError as e:
+                self.status(str(e))
+            d.response(Gtk.ResponseType.CLOSE)
+        for p in info["available"]:
+            if p["id"] in linked:
+                b = Gtk.Button(label=f"Disconnect {p['name']}")
+                b.connect("clicked", lambda _b, i=p["id"], n=p["name"]:
+                          disconnect(i, n))
+            else:
+                b = Gtk.Button(label=f"Connect {p['name']}")
+                b.connect("clicked", lambda _b, i=p["id"], n=p["name"]:
+                          connect(i, n))
+            area.pack_start(b, False, False, 0)
+            first = first or b
+        d.show_all()
+        if first:
+            first.grab_focus()
+        d.run()
+        d.destroy()
+
+    def on_delete_account(self):
+        try:
+            info = self.client.call("GET", "me/logins")
+        except sc.ApiError as e:
+            self.status(str(e))
+            return
+        if not sc.ask(self, "Delete your account for good?",
+                      "Your posts, comments, messages, songs, reels, pages "
+                      "and games are deleted too. This cannot be undone."):
+            return
+        if info["has_password"]:
+            d = Gtk.Dialog(title="Confirm with your password",
+                           transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Delete my account", Gtk.ResponseType.OK)
+            area = d.get_content_area()
+            area.set_border_width(10)
+            entry = sc.labelled(area, "Your _password",
+                                Gtk.Entry(visibility=False))
+            d.show_all()
+            entry.grab_focus()
+            ok = d.run() == Gtk.ResponseType.OK
+            body = {"password": entry.get_text()}
+            d.destroy()
+            if not ok:
+                return
+        else:
+            word = sc.ask_text(self, "Confirm", "Type the word _DELETE to "
+                               "confirm")
+            if not word:
+                return
+            body = {"confirm": word.strip().upper()}
+        try:
+            self.client.call("DELETE", "me", body)
+        except sc.ApiError as e:
+            self.status(str(e))
+            return
+        sc.say("Your account is deleted.", "important")
+        self.client.settings.pop("token", None)
+        self.client.save()
+        self.destroy()
 
     def on_choose_photo(self):
         d = Gtk.FileChooserDialog(title="Choose a picture", transient_for=self,
@@ -1474,7 +1591,7 @@ class ProfileDialog(Gtk.Dialog):
 
 def main():
     if "--version" in sys.argv:
-        print("Always Talking With Sona 1.2.2")
+        print("Always Talking With Sona 1.3.0")
         return
     client = sc.Client()
     while True:

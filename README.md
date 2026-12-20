@@ -68,6 +68,15 @@ There are three parts:
   All questions, words and stories are original to Always Talking With Sona.
 - **Create** has one list of everything you can make: a post, a song, a
   reel, a group, a page, a game, or your profile.
+- **Sign in with Google, Facebook or Apple:** on the welcome page and
+  in the desktop sign-in window. If you have no account yet, one is made
+  for you with your name. Your email address is not kept. In Settings,
+  Connected sign-ins lets you connect or disconnect each one, and Delete
+  my account removes your account and everything in it. These buttons
+  only show once the server has keys from that company (see DEPLOY.md).
+- **Open Facebook:** a button in Settings that opens facebook.com in
+  your web browser. Facebook does not let other apps show your news feed
+  or messages, so the app cannot show them inside itself.
 - **Reports:** report a post, comment, message or person. The first
   account made on a server is its administrator and sees the reports
   (on the web page, under Reports) and can remove things.
@@ -127,9 +136,11 @@ stereo WAV files.
 ## Tests
 
     python3 tests/test_server.py
+    python3 tests/test_oauth.py
 
 It starts a server with an empty database and tries every feature
-through the API. `nix-build` runs it too.
+through the API. The second tries signing in with a pretend Google and
+a pretend Facebook that run on this computer. `nix-build` runs both.
 
 ## License
 

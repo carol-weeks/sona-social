@@ -135,9 +135,33 @@ function viewSignin() {
       announce("Your account is ready. Welcome to Always Talking With Sona.");
     }, join.querySelector("button"));
   });
+  const others = el("section", { "aria-labelledby": "h-others", hidden: true },
+    el("h2", { id: "h-others", text: "Or sign in with another account" }),
+    el("p", { class: "meta", text: "If you have no account here yet, one is made for you. Your email address is not kept." }),
+    el("div", { class: "actions", id: "other-sign-ins" }));
   page("Welcome to Always Talking With Sona",
     el("p", { text: "Share news with friends, join groups, and send messages. Made for screen readers." }),
-    signin, join);
+    signin, others, join);
+  api("GET", "info").then((info) => {
+    const box = others.querySelector("#other-sign-ins");
+    for (const p of info.sign_in_with || []) {
+      box.append(el("a", { class: "button-link", href: `/auth/${p.id}/start?app=web`, text: `Sign in with ${p.name}` }));
+    }
+    others.hidden = !(info.sign_in_with || []).length;
+  }).catch(() => {});
+}
+
+// The company sent the person back here with a one-time code.
+async function viewOAuth(code) {
+  page("Signing you in", el("p", { text: "One moment, please." }));
+  try {
+    const r = await api("POST", "auth/redeem", { code });
+    history.replaceState(null, "", "#/feed");
+    await signedIn(r, r.new ? "#/profile-edit/welcome" : "#/feed");
+    announce(r.new ? "Your account is ready. Welcome to Always Talking With Sona." : `Welcome back, ${r.name}.`);
+  } catch (err) {
+    page("Sign-in did not work", errorBox(err), el("p", {}, el("a", { href: "#/signin", text: "Back to sign in" })));
+  }
 }
 
 async function signedIn(r, next) {
@@ -995,7 +1019,7 @@ async function viewProfileEdit(welcome) {
 }
 
 // ---------- settings and admin ----------
-async function viewSettings() {
+async function viewSettings(linkedNow) {
   const me = await api("GET", "me");
   const form = el("section", {}, el("h2", { text: "My profile" }),
     el("p", {}, el("a", { href: "#/profile-edit", text: "Edit my profile: picture, name, birthday and more" })));
@@ -1005,10 +1029,40 @@ async function viewSettings() {
     localStorage.setItem("sonaSocialSounds", sounds.checked ? "on" : "off");
     announce(sounds.checked ? "Sounds on." : "Sounds off.");
   });
+  const logins = await api("GET", "me/logins");
+  const linkedIds = logins.linked.map((p) => p.id);
+  const connected = el("section", { "aria-labelledby": "h-logins" }, el("h2", { id: "h-logins", text: "Connected sign-ins" }),
+    el("ul", { class: "list" }, logins.linked.length ? logins.linked.map((p) => el("li", {}, `${p.name} is connected. `,
+      el("button", { type: "button", class: "plain", text: `Disconnect ${p.name}`, onclick: () => guard(async () => {
+        await api("DELETE", `me/logins/${p.id}`); announce(`${p.name} is disconnected.`); route(); }) })))
+      : el("li", { text: logins.available.length ? "None yet." : "Signing in with Google, Facebook or Apple is not set up on this server yet." })),
+    el("div", { class: "actions" }, logins.available.filter((p) => !linkedIds.includes(p.id)).map((p) =>
+      el("button", { type: "button", text: `Connect ${p.name}`, onclick: () => guard(async () => {
+        const t = await api("POST", "auth/link-ticket", { provider: p.id }); location.href = t.url; }) }))));
+  const del = el("form", { class: "card", "aria-labelledby": "h-delete" },
+    el("h2", { id: "h-delete", text: "Delete my account" }),
+    el("p", { text: "This deletes your account, your posts, comments, messages, songs, reels, pages and games for good. It cannot be undone." }),
+    logins.has_password
+      ? [el("label", { for: "del-pass", text: "Your password, to confirm" }), el("input", { id: "del-pass", type: "password", autocomplete: "current-password", required: true })]
+      : [el("label", { for: "del-pass", text: "Type the word DELETE to confirm" }), el("input", { id: "del-pass", required: true, autocomplete: "off" })],
+    el("button", { type: "submit", text: "Delete my account for good" }));
+  del.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    if (!confirm("Delete your account and everything in it for good?")) return;
+    const v = del.querySelector("#del-pass").value;
+    guard(async () => {
+      await api("DELETE", "me", logins.has_password ? { password: v } : { confirm: v.trim().toUpperCase() });
+      announce("Your account is deleted.");
+      state.token = null; localStorage.removeItem("sonaSocialToken"); signedOut();
+    }, del.querySelector("button"));
+  });
   page("Settings", form,
     el("section", {}, el("h2", { text: "Sounds" }), el("label", { for: "s-sounds" }, sounds, " Play a sound for new messages and notifications")),
+    connected,
     el("section", {}, el("h2", { text: "Account" }), el("p", { text: `Signed in as ${me.username}.` }),
-      el("button", { type: "button", text: "Sign out", onclick: () => guard(async () => { await api("POST", "logout").catch(() => {}); signedOut(); }) })));
+      el("button", { type: "button", text: "Sign out", onclick: () => guard(async () => { await api("POST", "logout").catch(() => {}); signedOut(); }) })),
+    del);
+  if (linkedNow) announce(`${{ google: "Google", facebook: "Facebook", apple: "Apple" }[linkedNow] || "Your account"} is connected. You can sign in with it now.`);
 }
 
 async function viewAdmin() {
@@ -1092,7 +1146,7 @@ async function startPolling() {
 async function route() {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   const name = parts[0] || "feed";
-  if (!state.token && name !== "signin") { location.hash = "#/signin"; return; }
+  if (!state.token && name !== "signin" && name !== "oauth") { location.hash = "#/signin"; return; }
   if (state.token && name === "signin") { location.hash = "#/feed"; return; }
   if (state.token && !state.me) {
     try { await loadMe(); } catch (e) { return; }
@@ -1109,7 +1163,9 @@ async function route() {
     pages: () => viewPages(parts[1] === "new"), page: () => viewPage(parts[1]),
     games: viewGames, play: () => viewPlay(parts[1]), "make-game": viewMakeGame,
     "profile-edit": () => viewProfileEdit(parts[1] === "welcome"),
-    notifications: viewNotifications, settings: viewSettings, admin: viewAdmin,
+    notifications: viewNotifications, admin: viewAdmin,
+    settings: () => viewSettings((parts[1] || "").startsWith("linked-") ? parts[1].slice(7) : null),
+    oauth: () => viewOAuth(parts[1]),
     create: () => viewCreate(parts[1]), music: () => viewMedia("music"), reels: () => viewMedia("reels"),
     pokes: viewPokes,
     messages: () => (parts[1] ? viewConversation(parts[1]) : viewMessages()),
