@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sona Social</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<!-- Sona Social. Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0. -->
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <p class="brand">Sona Social</p>
+  <nav id="nav" aria-label="Main" hidden>
+    <ul>
+      <li><a href="#/feed" data-view="feed">News feed</a></li>
+      <li><a href="#/friends" data-view="friends">Friends <span id="count-friends" class="count"></span></a></li>
+      <li><a href="#/messages" data-view="messages">Messages <span id="count-messages" class="count"></span></a></li>
+      <li><a href="#/groups" data-view="groups">Groups</a></li>
+      <li><a href="#/notifications" data-view="notifications">Notifications <span id="count-notifications" class="count"></span></a></li>
+      <li><a href="#/me" data-view="me">My profile</a></li>
+      <li><a href="#/settings" data-view="settings">Settings</a></li>
+      <li id="nav-admin" hidden><a href="#/admin" data-view="admin">Reports</a></li>
+    </ul>
+  </nav>
+</header>
+<main id="main" tabindex="-1"></main>
+<div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<div id="alert" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+<footer>
+  <p>Sona Social, made for screen readers. Free software under the
+  <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU AGPL 3.0</a>.
+  Copyright 2026 Carol and Josh.</p>
+</footer>
+</body>
+</html>

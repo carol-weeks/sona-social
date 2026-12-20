@@ -1,0 +1,65 @@
+# Putting Sona Social on sonalinux.com
+
+This guide is for the owner of sonalinux.com (Chase). Nothing here has
+been done on the real server.
+
+## What is needed
+
+- One small service: `sona-social-server`. Python 3 only, no other
+  libraries. It keeps everything in one SQLite file.
+- A web address, for example `https://social.sonalinux.com`, with HTTPS.
+  The server itself speaks plain HTTP on 127.0.0.1, so nginx (or Caddy)
+  in front does HTTPS.
+- Long polling: `/api/wait` requests stay open up to 25 seconds, so the
+  proxy timeout must be longer than that.
+
+## NixOS
+
+`nixos-module.nix` in this repository adds the service. In the server's
+configuration:
+
+    imports = [ /path/to/sona-social/nixos-module.nix ];
+    services.sona-social = {
+      enable = true;
+      package = pkgs.callPackage /path/to/sona-social/default.nix {};
+      domain = "social.sonalinux.com";   # also sets up nginx and HTTPS
+    };
+
+The data is in `/var/lib/sona-social`. Back up `sona-social.db` (and
+the `-wal` file next to it) like any SQLite database.
+
+## Without NixOS
+
+    sona-social-server --host 127.0.0.1 --port 8470 \
+        --data /var/lib/sona-social --behind-proxy --quiet
+
+and in nginx:
+
+    location / {
+        proxy_pass http://127.0.0.1:8470;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 60s;
+        client_max_body_size 100k;
+    }
+
+## The first account
+
+The first account made on a new server is its administrator. Make that
+account yourself before you tell anyone the address. The administrator
+sees reports on the web page under Reports, and can remove posts,
+comments, messages and accounts.
+
+## Pointing the apps at it
+
+In the desktop apps, the sign-in window has a Server address box: type
+`https://social.sonalinux.com`. Once the server is live, the default in
+`desktop/sona_social_client.py` (`LOCAL`) can be changed to it, so
+nobody has to type it.
+
+## Before going live
+
+- A privacy policy and rules for what may be posted.
+- Someone who reads the reports.
+- Passwords are stored with scrypt; sign-in tries are limited to 10 a
+  minute for each address. There is no password reset by email yet; the
+  administrator would have to help.
