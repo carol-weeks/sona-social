@@ -1,4 +1,4 @@
-# Putting Sona Social on sonalinux.com
+# Putting Talking With Sona on sonalinux.com
 
 This guide is for the owner of sonalinux.com (Chase). Nothing here has
 been done on the real server.

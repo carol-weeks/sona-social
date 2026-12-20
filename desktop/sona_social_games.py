@@ -1,6 +1,6 @@
-"""Sona Social desktop: the Games tab, the game window, and Make a game.
+"""Talking With Sona desktop: the Games tab, the game window, and Make a game.
 
-Sona Social
+Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 

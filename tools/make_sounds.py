@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Make Sona Social's sounds: soft original chimes, 24-bit, 48,000 Hz,
+"""Make Talking With Sona's sounds: soft original chimes, 24-bit, 48,000 Hz,
 stereo WAV. Run: python3 tools/make_sounds.py
 
-Sona Social. Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
+Talking With Sona. Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
 """
 import math
 import os

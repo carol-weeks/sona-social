@@ -1,26 +1,26 @@
-# NixOS service for the Sona Social server.
-# Sona Social. Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
+# NixOS service for the Talking With Sona server.
+# Talking With Sona. Copyright (C) 2026 Carol and Josh (jhdrummer3). AGPL-3.0.
 { config, lib, pkgs, ... }:
 let cfg = config.services.sona-social;
 in {
   options.services.sona-social = {
-    enable = lib.mkEnableOption "the Sona Social server";
+    enable = lib.mkEnableOption "the Talking With Sona server";
     package = lib.mkOption {
       type = lib.types.package;
-      description = "The Sona Social package (default.nix in its repository).";
+      description = "The Talking With Sona package (default.nix in its repository).";
     };
     port = lib.mkOption { type = lib.types.port; default = 8470; };
     domain = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "social.sonalinux.com";
-      description = "If set, nginx serves Sona Social here with HTTPS (Let's Encrypt).";
+      description = "If set, nginx serves Talking With Sona here with HTTPS (Let's Encrypt).";
     };
   };
 
   config = lib.mkIf cfg.enable {
     systemd.services.sona-social = {
-      description = "Sona Social server";
+      description = "Talking With Sona server";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       serviceConfig = {

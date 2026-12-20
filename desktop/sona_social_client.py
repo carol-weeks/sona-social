@@ -1,7 +1,7 @@
-"""Shared parts of the Sona Social and Sona Messages desktop apps: the
+"""Shared parts of the Talking With Sona and Sona Messages desktop apps: the
 server connection, settings, sign-in window, speech and sounds.
 
-Sona Social
+Talking With Sona
 Copyright (C) 2026 Carol and Josh (jhdrummer3)
 License: GNU Affero General Public License, version 3 (AGPL-3.0).
 """
@@ -246,7 +246,7 @@ class Client:
                 msg = None
             raise ApiError(msg or f"The server said {e.code}.", e.code) from None
         except (urllib.error.URLError, OSError, TimeoutError):
-            raise ApiError("Sona Social cannot be reached. Check the internet "
+            raise ApiError("Talking With Sona cannot be reached. Check the internet "
                            "connection and the server address.") from None
 
     def run(self, method, path, body, done, timeout=15):
@@ -443,7 +443,7 @@ class SignIn(Gtk.Dialog):
         area = self.get_content_area()
         area.set_border_width(12)
         area.set_spacing(6)
-        intro = Gtk.Label(label="Sona Social and Sona Messages use the same "
+        intro = Gtk.Label(label="Talking With Sona and Sona Messages use the same "
                                 "account. Sign in, or create a new account.",
                           xalign=0)
         intro.set_line_wrap(True)
@@ -471,7 +471,7 @@ class SignIn(Gtk.Dialog):
                                Gtk.Entry(text=client.server,
                                          activates_default=True))
         self.server.get_accessible().set_description(
-            "Leave it as it is to use the Sona Social on this computer")
+            "Leave it as it is to use Talking With Sona on this computer")
         self.status = Gtk.Label(xalign=0, selectable=True)
         self.status.set_line_wrap(True)
         area.pack_start(self.status, False, False, 0)
@@ -540,7 +540,7 @@ def sign_in_if_needed(client, app_name):
             return True
         except ApiError as e:
             if e.status != 401:
-                message(None, "Sona Social cannot be reached", str(e),
+                message(None, "Talking With Sona cannot be reached", str(e),
                         Gtk.MessageType.WARNING)
                 return False
     d = SignIn(client, app_name)
@@ -634,7 +634,7 @@ def open_messages(to=None):
 
 
 def messages_running():
-    """True when Sona Messages is open, so Sona Social leaves the news of
+    """True when Sona Messages is open, so Talking With Sona leaves the news of
     new messages to it instead of saying them twice."""
     me = os.getuid()
     for pid in os.listdir("/proc"):
