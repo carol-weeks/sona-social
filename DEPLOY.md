@@ -56,6 +56,9 @@ too. Songs can be up to 30 MB and reels up to 100 MB, so with nginx set
 The files are served at `/media/NAME` with long random names and no
 sign-in, because audio and video players cannot send one.
 
+Profile pictures (PNG, JPEG, WebP, GIF, up to 5 MB) are kept and served
+the same way.
+
 ## The first account
 
 The first account made on a new server is its administrator. Make that

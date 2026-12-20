@@ -53,3 +53,17 @@ label.choice input, label input[type=checkbox] { width: auto; }
 .description { color: var(--muted); }
 section.shared { border-left: 4px solid var(--accent); border-radius: 0 .4rem .4rem 0; margin: .5rem 0; }
 .share-form { margin-top: .5rem; }
+.avatar { width: 2.2rem; height: 2.2rem; border-radius: 50%; object-fit: cover; vertical-align: middle; margin-right: .5rem; }
+.profile-photo { width: 9rem; height: 9rem; border-radius: 50%; object-fit: cover; display: block; margin: .3rem 0 .6rem; border: 3px solid var(--accent); }
+a.button-link { display: inline-block; padding: .45rem .9rem; margin: .3rem .3rem 0 0; border: 2px solid var(--accent); border-radius: .4rem; background: var(--accent); color: var(--accent-text); text-decoration: none; font-weight: 600; }
+li.game h3 { margin: .2rem 0; }
+.game-box { font-size: 1.25rem; }
+.game-text { font-size: 1.35rem; line-height: 1.6; padding: .6rem; border-left: 5px solid var(--accent); background: var(--bg); white-space: pre-wrap; }
+ul.choices { list-style: none; padding: 0; display: grid; gap: .5rem; }
+button.choice { width: 100%; text-align: left; font-size: 1.2rem; padding: .7rem 1rem; margin: 0; }
+.game-input input { font-size: 1.3rem; }
+fieldset.mk-question, fieldset.mk-result { margin: .8rem 0; }
+.mk-answer { border-top: 1px dashed var(--line); padding-top: .3rem; margin-top: .3rem; }
+.mk-answer label { font-weight: normal; }
+.mk-answer select { width: auto; }
+.skip-link { display: inline-block; margin: .6rem 0 0 .5rem; }

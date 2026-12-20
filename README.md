@@ -42,7 +42,32 @@ There are three parts:
   say what the video shows, so people who cannot see it know. The
   desktop app plays the sound of a reel; Open link or video opens it in
   the video player.
-- **My profile:** your name, where you live and a few words about you.
+- **Create your profile:** right after you make an account, and any
+  time in My profile: your picture (with a description of it, for people
+  who cannot see it), name, where you live, work and school, birthday
+  without the year, things you like, your website and a few words about
+  you. All optional except your name.
+- **Pages:** for a club, a business, a band, a cause or anything people
+  can follow. The owner posts as the page; followers see its posts in
+  their news feed.
+- **Games:** all words and choices, with no timers, so they work with a
+  screen reader, a braille display, large print, a keyboard, a mouse or
+  touch. After each answer the new text comes first (it is spoken in the
+  desktop app and gets focus on the web page), then the choices.
+  - Trivia: Animals, Science and Nature, World Geography, Music.
+  - Word games: Word Scramble (you can hear the letters one by one) and
+    Letter Guess.
+  - Name tests and personality: Your Superhero Name, Your Cozy Cafe Name,
+    Which Season Are You?
+  - Simulators: Lemonade Stand (seven days of weather, cups and prices)
+    and Little Farm (twelve weeks of planting and harvests).
+  - Other fun: Number Guess.
+  - **Make a game:** your own trivia quiz, or a "Which one are you?"
+    test where each answer leads to a result. It is posted on your news
+    feed so friends can play it. Every game can share your result.
+  All questions, words and stories are original to Sona Social.
+- **Create** has one list of everything you can make: a post, a song, a
+  reel, a group, a page, a game, or your profile.
 - **Reports:** report a post, comment, message or person. The first
   account made on a server is its administrator and sees the reports
   (on the web page, under Reports) and can remove things.
@@ -59,7 +84,7 @@ There are three parts:
 - `sona-messages --to USERNAME` opens a chat with that person. Sona
   Social's **Send a message** button does this.
 
-## Made for screen readers
+## Made for blind and sighted people
 
 - In the desktop apps every list works the same way: the arrow keys move
   through it, and the buttons after it work on the chosen line. Every
@@ -68,6 +93,10 @@ There are three parts:
   is announced through a live region. Posts are articles with headings,
   so the heading keys jump from post to post. It follows the light or
   dark setting of the computer.
+- Sighted people get pictures, colors and large, clear buttons; nothing is
+  told only by a picture, a sound or a color.
+- In the desktop app, Control+Page Down and Control+Page Up move between
+  the tabs.
 - Text that changes all the time (like "5 minutes ago") is not used in
   places the screen reader would read again and again.
 
