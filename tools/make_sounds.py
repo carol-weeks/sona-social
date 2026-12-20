@@ -53,3 +53,11 @@ if __name__ == "__main__":
     save("message", chime([784.0, 1046.5, 1318.5]))          # rising: G C E
     save("sent", chime([1174.7, 880.0], length=0.25, volume=0.25))
     save("notification", chime([659.3, 987.8], length=0.6, gap=0.14))
+    # A poke: two quick taps, left then right.
+    save("poke", chime([523.3, 523.3], length=0.12, gap=0.11, volume=0.4))
+    # A kiss: a soft little rise and fall.
+    save("kiss", chime([1046.5, 1396.9, 1174.7], length=0.3, gap=0.06,
+                       volume=0.25))
+    # A hug: a warm, slow chord that wraps around both ears.
+    save("hug", chime([261.6, 329.6, 392.0, 523.3], length=1.0, gap=0.12,
+                      volume=0.3))

@@ -189,8 +189,12 @@ function postCard(post, opts = {}) {
     const v = pick.value; pick.value = "";
     if (v) guard(() => react(v === "none" ? null : v));
   });
+  const shareBox = el("div");
   const actions = el("div", { class: "actions" }, like, pick,
     opts.top ? null : el("a", { href: `#/post/${post.id}`, text: "Comments" }),
+    (post.can_share || (post.shared && !post.shared.missing && post.shared.can_share))
+      ? el("button", { type: "button", class: "plain", text: "Share", "aria-expanded": "false",
+          onclick: (ev) => toggleShare(post, shareBox, ev.target) }) : null,
     el("button", { type: "button", class: "plain", text: "Report", onclick: () => report("post", post.id) }),
     post.can_delete ? el("button", { type: "button", class: "plain", text: "Delete",
       onclick: async (ev) => {
@@ -201,11 +205,73 @@ function postCard(post, opts = {}) {
           if (opts.top) location.hash = "#/feed"; else ev.target.closest("article").remove();
         });
       } }) : null);
+  const what = post.kind === "music" ? " shared a song" : post.kind === "reel" ? " shared a reel"
+    : post.shared ? " shared a post" : "";
   return el("article", { "aria-labelledby": `post-${post.id}-h` },
-    el(heading, { id: `post-${post.id}-h` }, personLink(post.author), where),
+    el(heading, { id: `post-${post.id}-h` }, personLink(post.author), what, where),
     el("p", { class: "meta", text: `${ago(post.created)}${vis}` }),
-    el("p", { class: "text", text: post.text }),
-    summary, actions);
+    post.text ? el("p", { class: "text", text: post.text }) : null,
+    mediaPart(post),
+    post.shared ? sharedPart(post.shared) : null,
+    summary, actions, shareBox);
+}
+
+// The song or reel of a post: its player, title and description.
+function mediaPart(post) {
+  if (post.kind === "music") {
+    const name = post.artist ? `${post.title} by ${post.artist}` : post.title;
+    return el("div", { class: "media" },
+      el("p", { class: "song", text: `Song: ${name}` }),
+      post.media ? el("audio", { controls: true, preload: "none", src: post.media, "aria-label": `Play ${name}` }) : null,
+      post.link ? el("p", {}, el("a", { href: post.link, rel: "noopener noreferrer", target: "_blank",
+        text: `Listen to ${post.title} on another website (opens a new tab)` })) : null);
+  }
+  if (post.kind === "reel") {
+    const id = `reel-desc-${post.id}`;
+    return el("div", { class: "media" },
+      el("video", { controls: true, preload: "metadata", src: post.media, playsinline: true,
+        "aria-label": "Reel video", "aria-describedby": id }),
+      el("p", { id, class: "description", text: `What the video shows: ${post.description}` }));
+  }
+  return null;
+}
+
+function sharedPart(orig) {
+  if (orig.missing) return el("p", { class: "meta", text: "The shared post is no longer available." });
+  const what = orig.kind === "music" ? "a song" : orig.kind === "reel" ? "a reel" : "a post";
+  return el("section", { class: "shared", "aria-label": `Shared ${what} by ${orig.author.name}` },
+    el("p", { class: "meta" }, `Shared ${what} by `, personLink(orig.author), `, ${ago(orig.created)}`),
+    orig.text ? el("p", { class: "text", text: orig.text }) : null,
+    mediaPart(orig),
+    el("p", {}, el("a", { href: `#/post/${orig.id}`, text: "Open the original post" })));
+}
+
+function toggleShare(post, box, button) {
+  if (box.firstChild) {
+    box.replaceChildren(); button.setAttribute("aria-expanded", "false"); return;
+  }
+  button.setAttribute("aria-expanded", "true");
+  const id = `share-${post.id}`;
+  const form = el("form", { class: "share-form" },
+    el("label", { for: id, text: "Say something about it (optional)" }),
+    el("textarea", { id, maxlength: "5000", rows: "2" }),
+    el("label", { for: id + "-vis", text: "Who can see your share" }),
+    el("select", { id: id + "-vis" },
+      el("option", { value: "friends", text: "Friends" }),
+      el("option", { value: "public", text: "Everyone" })),
+    el("button", { type: "submit", text: "Share now" }),
+    el("button", { type: "button", class: "plain", text: "Cancel", onclick: () => { box.replaceChildren(); button.setAttribute("aria-expanded", "false"); button.focus(); } }));
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    guard(async () => {
+      await api("POST", `posts/${post.id}/share`, { text: form.querySelector("textarea").value,
+        visibility: form.querySelector("select").value });
+      box.replaceChildren(); button.setAttribute("aria-expanded", "false"); button.focus();
+      announce("Shared to your news feed.");
+    }, form.querySelector("button[type=submit]"));
+  });
+  box.replaceChildren(form);
+  form.querySelector("textarea").focus();
 }
 
 function composer(groupId, onPosted) {
@@ -288,6 +354,137 @@ async function viewPost(id) {
     el("h2", { text: "Comments" }), comments, form);
 }
 
+// ---------- create: a post, a song or a reel ----------
+async function uploadFile(file, type) {
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  let res;
+  try {
+    res = await fetch(`/api/media?type=${type}&ext=${encodeURIComponent(ext)}`, {
+      method: "POST", body: file, headers: { Authorization: "Bearer " + state.token } });
+  } catch (e) { throw new Error("The upload did not reach Sona Social."); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "The upload did not work.");
+  return data.media;
+}
+
+function viewCreate(startKind) {
+  const kinds = [["post", "A post"], ["music", "A song"], ["reel", "A reel (a short video)"]];
+  const fieldset = el("fieldset", {}, el("legend", { text: "What do you want to create?" }),
+    kinds.map(([k, w]) => el("label", { class: "choice" },
+      el("input", { type: "radio", name: "create-kind", value: k, checked: k === (startKind || "post") }), ` ${w}`)));
+  const part = (id, label, input, kindsShown) => {
+    const box = el("div", { "data-kinds": kindsShown }, el("label", { for: id, text: label }), input);
+    return box;
+  };
+  const form = el("form", { class: "card", "aria-labelledby": "h-create" },
+    el("h2", { id: "h-create", text: "Create" }), fieldset,
+    part("c-title", "Song title", el("input", { id: "c-title", maxlength: "120" }), "music"),
+    part("c-artist", "Who made or sings it (optional)", el("input", { id: "c-artist", maxlength: "120" }), "music"),
+    part("c-audio", "Sound file: MP3, OGG, Opus, WAV, FLAC or M4A, up to 30 MB. Only share music you made or may share.",
+      el("input", { id: "c-audio", type: "file", accept: ".mp3,.ogg,.opus,.wav,.flac,.m4a,audio/*" }), "music"),
+    part("c-link", "Or a link to the song, starting with https:// (optional)", el("input", { id: "c-link", type: "url", maxlength: "500" }), "music"),
+    part("c-video", "Video file: MP4 or WebM, up to 100 MB",
+      el("input", { id: "c-video", type: "file", accept: ".mp4,.webm,video/mp4,video/webm" }), "reel"),
+    part("c-desc", "Describe what the video shows, for people who cannot see it", el("textarea", { id: "c-desc", maxlength: "1000" }), "reel"),
+    part("c-text", "What would you like to say?", el("textarea", { id: "c-text", maxlength: "5000" }), "post music reel"),
+    part("c-vis", "Who can see it", el("select", { id: "c-vis" },
+      el("option", { value: "friends", text: "Friends" }), el("option", { value: "public", text: "Everyone" })), "post music reel"),
+    el("button", { type: "submit", text: "Share it" }),
+    el("p", { id: "c-progress", role: "status" }));
+  const kind = () => form.querySelector("input[name=create-kind]:checked").value;
+  const show = () => form.querySelectorAll("[data-kinds]").forEach((d) => {
+    d.hidden = !d.dataset.kinds.split(" ").includes(kind());
+  });
+  fieldset.addEventListener("change", show);
+  show();
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const v = (id) => form.querySelector("#" + id).value.trim();
+    const progress = form.querySelector("#c-progress");
+    guard(async () => {
+      const k = kind();
+      const body = { kind: k, text: v("c-text"), visibility: v("c-vis") };
+      if (k === "post" && !body.text) throw new Error("Write something first.");
+      if (k === "music") {
+        Object.assign(body, { title: v("c-title"), artist: v("c-artist"), link: v("c-link") });
+        if (!body.title) throw new Error("Give the song a title.");
+        const file = form.querySelector("#c-audio").files[0];
+        if (!file && !body.link) throw new Error("Choose a sound file or type a link.");
+        if (file) { progress.textContent = "Uploading the song. Please wait."; body.media = await uploadFile(file, "audio"); }
+      }
+      if (k === "reel") {
+        body.description = v("c-desc");
+        const file = form.querySelector("#c-video").files[0];
+        if (!file) throw new Error("Choose the video file.");
+        if (!body.description) throw new Error("Describe what the video shows.");
+        progress.textContent = "Uploading the video. Please wait.";
+        body.media = await uploadFile(file, "video");
+      }
+      const p = await api("POST", "posts", body);
+      progress.textContent = "";
+      announce(k === "music" ? "Your song is shared." : k === "reel" ? "Your reel is shared." : "Posted.");
+      location.hash = k === "music" ? "#/music" : k === "reel" ? "#/reels" : `#/post/${p.id}`;
+    }, form.querySelector("button[type=submit]")).finally(() => { if (progress.textContent.startsWith("Uploading")) progress.textContent = ""; });
+  });
+  page("Create", form);
+}
+
+async function viewMedia(kind) {
+  const music = kind === "music";
+  const data = await api("GET", music ? "music" : "reels");
+  const list = postList(data.posts, music ? "No songs yet. Share the first one." : "No reels yet. Share the first one.");
+  let oldest = data.posts.length ? data.posts[data.posts.length - 1].id : 0;
+  const more = el("button", { type: "button", text: music ? "Show older songs" : "Show older reels", hidden: data.posts.length < 20 });
+  more.addEventListener("click", () => guard(async () => {
+    const d = await api("GET", `${music ? "music" : "reels"}?before=${oldest}`);
+    d.posts.forEach((p) => list.append(postCard(p)));
+    if (d.posts.length) oldest = d.posts[d.posts.length - 1].id;
+    more.hidden = d.posts.length < 20;
+    announce(`${d.posts.length} more.`);
+  }, more));
+  page(music ? "Music" : "Reels",
+    el("p", {}, el("a", { href: music ? "#/create/music" : "#/create/reel", text: music ? "Share a song" : "Make a reel" })),
+    el("p", { class: "meta", text: music ? "Songs from you, your friends, and songs shared with everyone. Each post heading starts a new song."
+      : "Short videos from you, your friends, and reels shared with everyone. Each reel says what the video shows." }),
+    list, more);
+}
+
+// ---------- pokes, kisses and hugs ----------
+const NUDGE_BUTTONS = { poke: "Poke", kiss: "Blow a kiss", hug: "Send a hug" };
+
+async function sendNudge(username, name, kind) {
+  await guard(async () => {
+    await api("POST", "nudges", { username, kind });
+    refreshCounts();
+    play(kind);
+    announce({ poke: `You poked ${name}.`, kiss: `You blew ${name} a kiss.`, hug: `You sent ${name} a hug.` }[kind]);
+  });
+}
+
+async function viewPokes() {
+  const [data, friends] = await Promise.all([api("GET", "nudges"), api("GET", "friends")]);
+  const received = el("ul", { class: "list" }, data.received.length ? data.received.map((n) => el("li", {},
+    el("p", {}, personLink(n.person), ` ${n.words}. `, el("span", { class: "meta", text: ago(n.created) })),
+    el("div", { class: "actions" },
+      el("button", { type: "button", text: n.answer, onclick: async () => { await sendNudge(n.person.username, n.person.name, n.kind); route(); } }),
+      el("button", { type: "button", class: "plain", text: "Dismiss", onclick: () => guard(async () => { await api("POST", `nudges/${n.id}/dismiss`); announce("Dismissed."); refreshCounts(); route(); }) }))))
+    : el("li", { text: "Nothing new. When a friend pokes you, blows you a kiss or sends you a hug, it shows here." }));
+  const pick = el("select", { id: "nudge-friend" }, friends.friends.map((f) => el("option", { value: f.username, text: f.name })));
+  const send = el("section", { "aria-labelledby": "h-send-nudge" },
+    el("h2", { id: "h-send-nudge", text: "Send one to a friend" }),
+    friends.friends.length ? [el("label", { for: "nudge-friend", text: "Friend" }), pick,
+      el("div", { class: "actions" }, Object.entries(NUDGE_BUTTONS).map(([k, w]) => el("button", { type: "button", text: w,
+        onclick: async () => { const o = pick.selectedOptions[0]; await sendNudge(o.value, o.textContent, k); route(); } })))]
+      : el("p", {}, "You can do this with friends. ", el("a", { href: "#/friends", text: "Find friends" })));
+  const sent = el("ul", { class: "list" }, data.sent.length ? data.sent.map((n) => el("li", {
+    text: `${{ poke: "You poked", kiss: "You blew a kiss to", hug: "You sent a hug to" }[n.kind]} ${n.person.name}, ${ago(n.created)}. Waiting for an answer.` }))
+    : el("li", { text: "Nothing waiting." }));
+  page("Pokes, kisses and hugs",
+    el("section", { "aria-labelledby": "h-got" }, el("h2", { id: "h-got", text: `For you (${data.received.length})` }), received),
+    send,
+    el("section", { "aria-labelledby": "h-sent" }, el("h2", { id: "h-sent", text: "You sent" }), sent));
+}
+
 // ---------- people ----------
 function friendButtons(user, after) {
   const box = el("div", { class: "actions" });
@@ -305,6 +502,11 @@ function friendButtons(user, after) {
   if (rel === "friends") box.append(el("button", { type: "button", class: "plain", text: "Unfriend", onclick: () => { if (confirm(`Unfriend ${user.name}?`)) act(`friends/${user.username}/remove`, "Unfriended."); } }));
   if (rel !== "you" && rel !== "blocked") {
     box.append(el("button", { type: "button", text: "Send a message", onclick: () => startChat([user.username]) }));
+  }
+  if (rel === "friends") {
+    for (const [k, w] of Object.entries(NUDGE_BUTTONS)) {
+      box.append(el("button", { type: "button", class: "plain", text: w, onclick: () => sendNudge(user.username, user.name, k) }));
+    }
   }
   return box;
 }
@@ -538,8 +740,9 @@ async function report(kind, id, username) {
 async function refreshCounts() {
   if (!state.token) return;
   try {
-    const [convs, friends, notes] = await Promise.all([
-      api("GET", "conversations"), api("GET", "friends"), api("GET", "notifications")]);
+    const [convs, friends, notes, nudges] = await Promise.all([
+      api("GET", "conversations"), api("GET", "friends"), api("GET", "notifications"), api("GET", "nudges")]);
+    setCount("pokes", nudges.received.length, "new");
     const unreadMsgs = convs.conversations.reduce((a, c) => a + c.unread, 0);
     const unreadNotes = notes.notifications.filter((n) => !n.read).length;
     setCount("messages", unreadMsgs, "new");
@@ -579,7 +782,7 @@ async function startPolling() {
       for (const n of r.notifications) {
         state.lastNote = Math.max(state.lastNote, n.id);
         announce(n.text);
-        play("notification");
+        play(n.kind && n.kind.startsWith("nudge-") ? n.kind.slice(6) : "notification");
       }
       if (r.messages.length || r.notifications.length) refreshCounts();
     } catch (e) {
@@ -594,6 +797,7 @@ async function route() {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   const name = parts[0] || "feed";
   if (!state.token && name !== "signin") { location.hash = "#/signin"; return; }
+  if (state.token && name === "signin") { location.hash = "#/feed"; return; }
   if (state.token && !state.me) {
     try { await loadMe(); } catch (e) { return; }
   }
@@ -607,6 +811,8 @@ async function route() {
     profile: () => viewProfile(parts[1]), me: () => viewProfile(state.me.username),
     friends: viewFriends, groups: viewGroups, group: () => viewGroup(parts[1]),
     notifications: viewNotifications, settings: viewSettings, admin: viewAdmin,
+    create: () => viewCreate(parts[1]), music: () => viewMedia("music"), reels: () => viewMedia("reels"),
+    pokes: viewPokes,
     messages: () => (parts[1] ? viewConversation(parts[1]) : viewMessages()),
   };
   state.view = name === "messages" && parts[1] ? "conversation" : name;

@@ -52,6 +52,14 @@ in {
             client_max_body_size 100k;
           '';
         };
+        locations."/api/media" = {
+          proxyPass = "http://127.0.0.1:${toString cfg.port}";
+          extraConfig = ''
+            client_max_body_size 100m;
+            proxy_request_buffering off;
+            proxy_read_timeout 600s;
+          '';
+        };
       };
     };
   };

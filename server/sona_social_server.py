@@ -31,7 +31,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 WEB_DIRS = [os.path.join(HERE, "..", "web"),
             os.path.join(HERE, "..", "..", "share", "sona-social", "web")]
@@ -43,6 +43,19 @@ MAX_COMMENT = 2000
 MAX_MESSAGE = 4000
 MAX_NAME = 60
 MAX_BIO = 500
+MAX_DESCRIPTION = 1000
+POST_KINDS = ("post", "music", "reel")
+# Poke, blow a kiss, send a hug: (what the other person hears, the button
+# to answer).
+NUDGES = {"poke": ("poked you", "Poke back"),
+          "kiss": ("blew you a kiss", "Blow a kiss back"),
+          "hug": ("sent you a hug", "Hug back")}
+# Uploads: the kinds allowed, how to recognise them, and the largest size.
+AUDIO_LIMIT = 30 * 1024 * 1024
+VIDEO_LIMIT = 100 * 1024 * 1024
+MEDIA_TYPES = {"mp3": "audio/mpeg", "ogg": "audio/ogg", "opus": "audio/ogg",
+               "wav": "audio/wav", "flac": "audio/flac", "m4a": "audio/mp4",
+               "mp4": "video/mp4", "webm": "video/webm"}
 PAGE = 20
 WAIT_SECONDS = 25
 SESSION_DAYS = 90
@@ -94,6 +107,13 @@ CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY, reporter INTEGER NOT NULL, kind TEXT NOT NULL,
   item_id INTEGER NOT NULL, reason TEXT NOT NULL, created REAL NOT NULL,
   done INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS nudges (
+  id INTEGER PRIMARY KEY, sender INTEGER NOT NULL, receiver INTEGER NOT NULL,
+  kind TEXT NOT NULL, created REAL NOT NULL,
+  answered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS media (
+  name TEXT PRIMARY KEY, owner INTEGER NOT NULL, kind TEXT NOT NULL,
+  size INTEGER NOT NULL, created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS posts_user ON posts(user_id, id);
 CREATE INDEX IF NOT EXISTS posts_group ON posts(group_id, id);
 CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
@@ -142,8 +162,29 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self.add_columns()
         self.db.commit()
         self.login_tries = {}   # address -> [times]
+        self.media_dir = os.path.join(os.path.dirname(os.path.abspath(path)),
+                                      "media")
+        os.makedirs(self.media_dir, mode=0o700, exist_ok=True)
+
+    def add_columns(self):
+        """Columns newer than version 1.0.0, added to an older database."""
+        new = {"posts": [("kind", "TEXT NOT NULL DEFAULT 'post'"),
+                         ("title", "TEXT NOT NULL DEFAULT ''"),
+                         ("artist", "TEXT NOT NULL DEFAULT ''"),
+                         ("description", "TEXT NOT NULL DEFAULT ''"),
+                         ("media", "TEXT NOT NULL DEFAULT ''"),
+                         ("link", "TEXT NOT NULL DEFAULT ''"),
+                         ("shared_id", "INTEGER")],
+               "notifications": [("kind", "TEXT NOT NULL DEFAULT ''")]}
+        for table, cols in new.items():
+            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS posts_kind ON posts(kind, id)")
 
     def q(self, sql, args=()):
         return self.db.execute(sql, args).fetchall()
@@ -206,9 +247,10 @@ class Store:
             return "friends"
         return "request sent" if row["requester"] == me else "request received"
 
-    def notify(self, uid, text, link=""):
-        self.run("INSERT INTO notifications (user_id, text, link, created) "
-                 "VALUES (?,?,?,?)", (uid, text, link, time.time()))
+    def notify(self, uid, text, link="", kind=""):
+        self.run("INSERT INTO notifications (user_id, text, link, created, "
+                 "kind) VALUES (?,?,?,?,?)",
+                 (uid, text, link, time.time(), kind))
 
     # ---------- posts ----------
     def can_see_post(self, me, post):
@@ -221,7 +263,7 @@ class Store:
             return True
         return self.is_friend(me, post["user_id"])
 
-    def post_json(self, me, post):
+    def post_json(self, me, post, depth=0):
         author = self.user_by_id(post["user_id"])
         counts = {k: 0 for k in REACTIONS}
         for r in self.q("SELECT kind, COUNT(*) n FROM reactions WHERE "
@@ -241,7 +283,45 @@ class Store:
                 "group": group, "created": post["created"],
                 "reactions": counts, "my_reaction": mine["kind"] if mine else None,
                 "comment_count": ncomments,
-                "can_delete": post["user_id"] == me or self.is_admin(me)}
+                "can_delete": post["user_id"] == me or self.is_admin(me),
+                "kind": post["kind"], "title": post["title"],
+                "artist": post["artist"], "description": post["description"],
+                "media": f"/media/{post['media']}" if post["media"] else "",
+                "media_type": MEDIA_TYPES.get(post["media"].rsplit(".", 1)[-1],
+                                              "") if post["media"] else "",
+                "link": post["link"],
+                "shared": self.shared_json(me, post, depth),
+                "share_count": self.one("SELECT COUNT(*) FROM posts WHERE "
+                                        "shared_id=?", (post["id"],))[0],
+                "can_share": self.can_share(me, post)}
+
+    def shared_json(self, me, post, depth):
+        if not post["shared_id"]:
+            return None
+        orig = self.one("SELECT * FROM posts WHERE id=?", (post["shared_id"],))
+        if not orig or not self.can_see_post(me, orig) or depth > 0:
+            return {"missing": True}
+        return self.post_json(me, orig, depth + 1)
+
+    def can_share(self, me, post):
+        """Public posts can be shared by anyone; your own by you, except
+        posts in groups, which stay in the group."""
+        if post["group_id"]:
+            return False
+        return post["visibility"] == "public" or post["user_id"] == me
+
+    def delete_post(self, pid):
+        row = self.one("SELECT media FROM posts WHERE id=?", (pid,))
+        for sql in ("DELETE FROM comments WHERE post_id=?",
+                    "DELETE FROM reactions WHERE post_id=?",
+                    "DELETE FROM posts WHERE id=?"):
+            self.run(sql, (pid,))
+        if row and row["media"]:
+            self.run("DELETE FROM media WHERE name=?", (row["media"],))
+            try:
+                os.remove(os.path.join(self.media_dir, row["media"]))
+            except OSError:
+                pass
 
     def is_admin(self, uid):
         row = self.user_by_id(uid)
@@ -367,9 +447,15 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/api/"):
                 if method != "GET":
                     raise ApiError(405, "Not allowed.")
-                self.static(path)
+                if path.startswith("/media/"):
+                    self.media_file(path[7:])
+                else:
+                    self.static(path)
                 return
             parts = [unquote(p) for p in path[5:].strip("/").split("/")]
+            if parts == ["media"] and method == "POST":
+                self.upload(query)
+                return
             if parts == ["wait"] and method == "GET":
                 self.wait(query)
                 return
@@ -408,6 +494,98 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
         raise ApiError(404, "Not found.")
+
+    # ---------- uploads ----------
+    def upload(self, query):
+        """POST /api/media?type=audio|video&ext=mp3 with the file as the
+        body. Returns {"media": name} to use in a new post."""
+        with self.store.lock:
+            me = self.me()
+        kind = query.get("type")
+        ext = (query.get("ext") or "").lower().lstrip(".")
+        if kind not in ("audio", "video") or ext not in MEDIA_TYPES or \
+                not MEDIA_TYPES[ext].startswith(kind):
+            raise ApiError(400, "Songs can be MP3, OGG, Opus, WAV, FLAC or "
+                                "M4A. Reels can be MP4 or WebM.")
+        length = int(self.headers.get("Content-Length") or 0)
+        limit = AUDIO_LIMIT if kind == "audio" else VIDEO_LIMIT
+        if length <= 0:
+            raise ApiError(400, "The file is empty.")
+        if length > limit:
+            raise ApiError(413, f"The file is too big. The most is "
+                                f"{limit // (1024 * 1024)} MB.")
+        name = secrets.token_urlsafe(18) + "." + ext
+        full = os.path.join(self.store.media_dir, name)
+        left = length
+        with open(full + ".part", "wb") as f:
+            first = b""
+            while left > 0:
+                chunk = self.rfile.read(min(left, 256 * 1024))
+                if not chunk:
+                    break
+                if len(first) < 16:
+                    first += chunk[:16]
+                f.write(chunk)
+                left -= len(chunk)
+        if left > 0 or not looks_like(ext, first):
+            os.remove(full + ".part")
+            raise ApiError(400, "That file is not a song or video this app "
+                                "can play." if left <= 0 else
+                           "The upload stopped before the end.")
+        os.replace(full + ".part", full)
+        with self.store.lock:
+            self.store.run("INSERT INTO media VALUES (?,?,?,?,?)",
+                           (name, me, kind, length, time.time()))
+            self.store.commit()
+        self.send_json(200, {"media": name})
+
+    def media_file(self, name):
+        """Songs and reels. Their names are long and random, so only people
+        who were shown a post know them (audio and video players cannot
+        send the sign-in). Supports Range, for skipping."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,40}\.[a-z0-9]{2,4}", name):
+            raise ApiError(404, "Not found.")
+        full = os.path.join(self.store.media_dir, name)
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            raise ApiError(404, "Not found.") from None
+        start, end = 0, size - 1
+        rng = self.headers.get("Range", "")
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+        partial = bool(m and (m.group(1) or m.group(2)))
+        if partial:
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", MEDIA_TYPES.get(
+            name.rsplit(".", 1)[-1], "application/octet-stream"))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.common_headers()
+        self.end_headers()
+        with open(full, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(left, 256 * 1024))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
     # ---------- long polling ----------
     def wait(self, query):
@@ -623,7 +801,11 @@ class Handler(BaseHTTPRequestHandler):
         if head == "posts":
             if method == "POST" and len(parts) == 1:
                 b = self.body()
-                text = text_field(b, "text", MAX_POST)
+                kind = b.get("kind", "post")
+                if kind not in POST_KINDS:
+                    raise ApiError(400, "A post, a song or a reel.")
+                extra = self.post_extras(kind, b, me)
+                text = text_field(b, "text", MAX_POST, required=kind == "post")
                 vis = b.get("visibility", "friends")
                 if vis not in ("friends", "public"):
                     raise ApiError(400, "Visibility is friends or public.")
@@ -636,8 +818,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(403, "Join the group to post in it.")
                     vis = "group"
                 pid = s.run("INSERT INTO posts (user_id, group_id, text, "
-                            "visibility, created) VALUES (?,?,?,?,?)",
-                            (me, gid, text, vis, time.time()))
+                            "visibility, created, kind, title, artist, "
+                            "description, media, link) VALUES "
+                            "(?,?,?,?,?,?,?,?,?,?,?)",
+                            (me, gid, text, vis, time.time(), kind,
+                             extra["title"], extra["artist"],
+                             extra["description"], extra["media"],
+                             extra["link"]))
                 s.commit()
                 return s.post_json(me, s.one("SELECT * FROM posts WHERE id=?",
                                              (pid,)))
@@ -652,12 +839,34 @@ class Handler(BaseHTTPRequestHandler):
                 if len(parts) == 2 and method == "DELETE":
                     if post["user_id"] != me and not s.is_admin(me):
                         raise ApiError(403, "Only the author can delete it.")
-                    for sql in ("DELETE FROM comments WHERE post_id=?",
-                                "DELETE FROM reactions WHERE post_id=?",
-                                "DELETE FROM posts WHERE id=?"):
-                        s.run(sql, (pid,))
+                    s.delete_post(pid)
                     s.commit()
                     return {"ok": True}
+                if parts[2:] == ["share"] and method == "POST":
+                    if post["shared_id"]:      # share the original
+                        orig = s.one("SELECT * FROM posts WHERE id=?",
+                                     (post["shared_id"],))
+                        if not orig or not s.can_see_post(me, orig):
+                            raise ApiError(404, "The original post is gone.")
+                        post = orig
+                    if not s.can_share(me, post):
+                        raise ApiError(403, "Only posts for everyone can be "
+                                            "shared.")
+                    b = self.body()
+                    text = text_field(b, "text", MAX_POST, required=False)
+                    vis = b.get("visibility", "friends")
+                    if vis not in ("friends", "public"):
+                        raise ApiError(400, "Visibility is friends or public.")
+                    new = s.run("INSERT INTO posts (user_id, text, visibility, "
+                                "created, kind, shared_id) VALUES "
+                                "(?,?,?,?,'post',?)",
+                                (me, text, vis, time.time(), post["id"]))
+                    if post["user_id"] != me:
+                        s.notify(post["user_id"], f"{s.user_by_id(me)['name']}"
+                                 " shared your post.", f"#/post/{new}")
+                    s.commit()
+                    return s.post_json(me, s.one("SELECT * FROM posts WHERE "
+                                                 "id=?", (new,)))
                 if parts[2:] == ["react"] and method == "POST":
                     kind = self.body().get("kind")
                     if kind is None:
@@ -697,6 +906,67 @@ class Handler(BaseHTTPRequestHandler):
                     s.commit()
                     return dict(s.post_json(me, post),
                                 comments=s.comments_json(me, pid))
+            raise ApiError(404, "Not found.")
+
+        if head in ("music", "reels") and method == "GET" and len(parts) == 1:
+            kind = "music" if head == "music" else "reel"
+            before = int(query.get("before") or 2 ** 62)
+            ids = s.friend_ids(me) + [me]
+            marks = ",".join("?" * len(ids))
+            rows = s.q(
+                f"SELECT * FROM posts WHERE kind=? AND id<? AND group_id IS "
+                f"NULL AND (visibility='public' OR user_id IN ({marks})) "
+                f"ORDER BY id DESC LIMIT ?", (kind, before, *ids, PAGE))
+            return {"posts": [s.post_json(me, p) for p in rows
+                              if s.can_see_post(me, p)]}
+
+        if head == "nudges":
+            if method == "GET" and len(parts) == 1:
+                def nj(r, who):
+                    return {"id": r["id"], "kind": r["kind"],
+                            "person": s.person(s.user_by_id(r[who])),
+                            "words": NUDGES[r["kind"]][0],
+                            "answer": NUDGES[r["kind"]][1],
+                            "created": r["created"]}
+                got = [nj(r, "sender") for r in s.q(
+                    "SELECT * FROM nudges WHERE receiver=? AND answered=0 "
+                    "ORDER BY id DESC", (me,))
+                    if not s.blocked_between(me, r["sender"])]
+                sent = [nj(r, "receiver") for r in s.q(
+                    "SELECT * FROM nudges WHERE sender=? AND answered=0 "
+                    "ORDER BY id DESC", (me,))]
+                return {"received": got, "sent": sent,
+                        "kinds": {k: {"words": v[0], "answer": v[1]}
+                                  for k, v in NUDGES.items()}}
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                kind = b.get("kind")
+                if kind not in NUDGES:
+                    raise ApiError(400, "Poke, kiss or hug.")
+                other = s.user_by_name(str(b.get("username", "")))
+                if other["id"] == me:
+                    raise ApiError(400, "You cannot do that to yourself.")
+                if not s.is_friend(me, other["id"]) or \
+                        s.blocked_between(me, other["id"]):
+                    raise ApiError(403, "You can only do this with friends.")
+                if s.one("SELECT 1 FROM nudges WHERE sender=? AND receiver=? "
+                         "AND kind=? AND answered=0", (me, other["id"], kind)):
+                    raise ApiError(409, f"{other['name']} has not answered "
+                                        "your last one yet.")
+                # Answering one they sent you.
+                s.run("UPDATE nudges SET answered=1 WHERE sender=? AND "
+                      "receiver=? AND kind=?", (other["id"], me, kind))
+                s.run("INSERT INTO nudges (sender, receiver, kind, created) "
+                      "VALUES (?,?,?,?)", (me, other["id"], kind, time.time()))
+                s.notify(other["id"], f"{s.user_by_id(me)['name']} "
+                         f"{NUDGES[kind][0]}.", "#/pokes", "nudge-" + kind)
+                s.commit()
+                return {"ok": True}
+            if method == "POST" and len(parts) == 3 and parts[2] == "dismiss":
+                s.run("UPDATE nudges SET answered=1 WHERE id=? AND receiver=?",
+                      (parts[1], me))
+                s.commit()
+                return {"ok": True}
             raise ApiError(404, "Not found.")
 
         if head == "comments" and len(parts) == 2 and method == "DELETE":
@@ -903,6 +1173,42 @@ class Handler(BaseHTTPRequestHandler):
 
         raise ApiError(404, "Not found.")
 
+    def post_extras(self, kind, b, me):
+        """Check the parts a song or a reel needs."""
+        s = self.store
+        out = {"title": "", "artist": "", "description": "", "media": "",
+               "link": ""}
+        if kind == "post":
+            return out
+        media = b.get("media") or ""
+        if media:
+            row = s.one("SELECT * FROM media WHERE name=? AND owner=?",
+                        (media, me))
+            if not row or s.one("SELECT 1 FROM posts WHERE media=?", (media,)):
+                raise ApiError(400, "That upload was not found. Choose the "
+                                    "file again.")
+            want = "audio" if kind == "music" else "video"
+            if row["kind"] != want:
+                raise ApiError(400, "A song needs a sound file; a reel needs "
+                                    "a video file.")
+            out["media"] = media
+        if kind == "music":
+            out["title"] = text_field(b, "title", MAX_NAME * 2)
+            out["artist"] = text_field(b, "artist", MAX_NAME * 2,
+                                       required=False)
+            link = text_field(b, "link", 500, required=False)
+            if link and not link.startswith("https://"):
+                raise ApiError(400, "A link starts with https://")
+            if not (link or media):
+                raise ApiError(400, "Add the song: a sound file or a link.")
+            out["link"] = link
+        else:
+            if not media:
+                raise ApiError(400, "Choose the video for the reel.")
+            out["description"] = text_field(
+                b, "description", MAX_DESCRIPTION)
+        return out
+
     def new_session(self, uid):
         token = secrets.token_urlsafe(32)
         self.store.run("INSERT INTO sessions VALUES (?,?,?)",
@@ -929,6 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def note_json(n):
     return {"id": n["id"], "text": n["text"], "link": n["link"],
+            "kind": n["kind"],
             "read": bool(n["is_read"]), "created": n["created"]}
 
 
@@ -948,12 +1255,15 @@ def report_text(s, r):
 
 
 def remove_user(s, uid):
+    for row in s.q("SELECT id FROM posts WHERE user_id=?", (uid,)):
+        s.delete_post(row["id"])
     for sql in (
             "DELETE FROM reactions WHERE post_id IN (SELECT id FROM posts "
             "WHERE user_id=?)",
             "DELETE FROM comments WHERE post_id IN (SELECT id FROM posts "
             "WHERE user_id=?)",
             "DELETE FROM posts WHERE user_id=?",
+            "DELETE FROM nudges WHERE sender=? OR receiver=?",
             "DELETE FROM comments WHERE user_id=?",
             "DELETE FROM reactions WHERE user_id=?",
             "DELETE FROM messages WHERE user_id=?",
@@ -967,6 +1277,24 @@ def remove_user(s, uid):
         s.run(sql, (uid,) * sql.count("?"))
 
 
+def looks_like(ext, head):
+    """Is the start of the file what its name says?"""
+    if ext == "mp3":
+        return head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF
+                                           and head[1] & 0xE0 == 0xE0)
+    if ext in ("ogg", "opus"):
+        return head.startswith(b"OggS")
+    if ext == "wav":
+        return head.startswith(b"RIFF") and head[8:12] == b"WAVE"
+    if ext == "flac":
+        return head.startswith(b"fLaC")
+    if ext in ("m4a", "mp4"):
+        return head[4:8] == b"ftyp"
+    if ext == "webm":
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -975,6 +1303,13 @@ class Server(ThreadingHTTPServer):
         self.store = store
         self.quiet = quiet
         self.behind_proxy = behind_proxy
+
+    def handle_error(self, request, client_address):
+        """A browser that closes a connection early (a song skipped, a
+        page closed) is normal, not an error worth printing."""
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def main(argv=None):
