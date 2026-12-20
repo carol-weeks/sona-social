@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""Sona Social desktop app: news feed, friends, groups, notifications and
+your profile, made for screen readers.
+
+Sona Social
+Copyright (C) 2026 Carol and Josh (jhdrummer3)
+License: GNU Affero General Public License, version 3 (AGPL-3.0).
+
+Every list works the same way: arrow keys move through it, and the buttons
+after it work on the chosen line.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HERE, "..", "lib", "sona-social"), HERE):
+    if os.path.exists(os.path.join(_lib, "sona_social_client.py")):
+        sys.path.insert(0, _lib)
+        break
+import sona_social_client as sc  # noqa: E402
+from sona_social_client import Gtk  # noqa: E402
+
+APP = "Sona Social"
+
+
+def post_text(p, with_author=True):
+    total = sum(p["reactions"].values())
+    parts = [f"{n} {k}" for k, n in p["reactions"].items() if n]
+    react = (f"{total} reaction{'s' if total != 1 else ''}: "
+             f"{', '.join(parts)}" if total else "no reactions")
+    mine = (f", you reacted {sc.REACTION_WORDS[p['my_reaction']]}"
+            if p["my_reaction"] else "")
+    where = f" in {p['group']['name']}" if p["group"] else ""
+    vis = "" if p["group"] else (", everyone" if p["visibility"] == "public"
+                                 else ", friends")
+    n = p["comment_count"]
+    head = f"{p['author']['name']}{where}: " if with_author else ""
+    return (f"{head}{sc.sentence(p['text'])} {sc.ago(p['created'])}{vis}. "
+            f"{react}{mine}. "
+            f"{n} comment{'s' if n != 1 else ''}.")
+
+
+class PostsPanel(Gtk.Box):
+    """A list of posts with the buttons for them; used by the feed, a
+    group and a profile."""
+
+    def __init__(self, win, source, composer=None, group=None,
+                 empty="Nothing here yet."):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.win = win
+        self.source = source        # API path that returns {"posts": [...]}
+        self.group = group
+        self.posts = []
+        if composer:
+            self.compose = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            self.compose.set_size_request(-1, 70)
+            self.compose.set_accepts_tab(False)
+            self.compose.get_accessible().set_name(composer)
+            sc.labelled(self, composer, self.compose)
+            row = Gtk.Box(spacing=6)
+            if group is None:
+                self.visibility = Gtk.ComboBoxText()
+                self.visibility.append("friends", "Friends can see it")
+                self.visibility.append("public", "Everyone can see it")
+                self.visibility.set_active_id("friends")
+                self.visibility.get_accessible().set_name("Who can see it")
+                row.pack_start(self.visibility, False, False, 0)
+            row.pack_start(sc.mnemonic_button("_Post", self.on_post), False,
+                           False, 0)
+            self.pack_start(row, False, False, 0)
+        lab = Gtk.Label(label="P_osts", use_underline=True, xalign=0)
+        self.list, scroll = sc.make_list("Posts", empty)
+        lab.set_mnemonic_widget(self.list)
+        self.list.connect("row-activated", lambda *_: self.on_comments())
+        self.pack_start(lab, False, False, 0)
+        self.pack_start(scroll, True, True, 0)
+        buttons = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                              max_children_per_line=8)
+        self.react_combo = Gtk.ComboBoxText()
+        self.react_combo.append("", "Choose a reaction")
+        for key, word in sc.REACTIONS:
+            self.react_combo.append(key, word)
+        self.react_combo.append("none", "Remove my reaction")
+        self.react_combo.set_active_id("")
+        self.react_combo.get_accessible().set_name("Choose a reaction")
+        self.react_combo.connect("changed", self.on_react_combo)
+        for w in (sc.mnemonic_button("_Like", self.on_like,
+                                     "Like the chosen post, or take the "
+                                     "like back"),
+                  self.react_combo,
+                  sc.mnemonic_button("Co_mments", self.on_comments,
+                                     "Read and write comments. Enter in "
+                                     "the list does the same."),
+                  sc.mnemonic_button("_Refresh", self.refresh),
+                  sc.mnemonic_button("Older p_osts", self.on_older),
+                  sc.mnemonic_button("Rep_ort", self.on_report),
+                  sc.mnemonic_button("_Delete", self.on_delete)):
+            buttons.add(w)
+        self.pack_start(buttons, False, False, 0)
+
+    def show_posts(self, posts, keep=None):
+        self.posts = posts
+        sc.fill(self.list, [(post_text(p), dict(p, _key=p["id"]))
+                            for p in posts], keep)
+
+    def refresh(self, announce=True):
+        keep = (sc.selected(self.list) or {}).get("id")
+
+        def done(out, err):
+            if err:
+                self.win.status(str(err))
+                return
+            self.show_posts(out["posts"], keep)
+            if announce:
+                n = len(out["posts"])
+                self.win.status(f"{n} post{'s' if n != 1 else ''}.", speak=False)
+        self.win.client.run("GET", self.source, None, done)
+
+    def on_older(self):
+        if not self.posts:
+            return
+        sep = "&" if "?" in self.source else "?"
+
+        def done(out, err):
+            if err:
+                self.win.status(str(err))
+                return
+            if not out["posts"]:
+                self.win.status("There are no older posts.")
+                return
+            keep = (sc.selected(self.list) or {}).get("id")
+            self.show_posts(self.posts + out["posts"], keep)
+            self.win.status(f"{len(out['posts'])} older posts added at the "
+                            "end of the list.")
+        self.win.client.run("GET", f"{self.source}{sep}before="
+                            f"{self.posts[-1]['id']}", None, done)
+
+    def on_post(self):
+        text = sc.text_of(self.compose).strip()
+        if not text:
+            self.win.status("Write something first.")
+            self.compose.grab_focus()
+            return
+        body = {"text": text}
+        if self.group is None:
+            body["visibility"] = self.visibility.get_active_id()
+        else:
+            body["group"] = self.group
+
+        def done(out, err):
+            if err:
+                self.win.status(str(err))
+                return
+            self.compose.get_buffer().set_text("")
+            self.show_posts([out] + self.posts, out["id"])
+            self.win.status("Posted.")
+        self.win.client.run("POST", "posts", body, done)
+
+    def chosen(self):
+        p = sc.selected(self.list)
+        if not p:
+            self.win.status("Choose a post in the list first.")
+        return p
+
+    def react(self, kind):
+        p = self.chosen()
+        if not p:
+            return
+
+        def done(out, err):
+            if err:
+                self.win.status(str(err))
+                return
+            self.posts = [out if x["id"] == out["id"] else x
+                          for x in self.posts]
+            row = self.list.get_selected_row()
+            row.data = dict(out, _key=out["id"])
+            row.label.set_text(post_text(out))
+            row.get_accessible().set_name(post_text(out))
+            self.win.status(f"You reacted with {sc.REACTION_WORDS[kind]}."
+                            if kind else "Reaction removed.")
+        self.win.client.run("POST", f"posts/{p['id']}/react", {"kind": kind},
+                            done)
+
+    def on_like(self):
+        p = self.chosen()
+        if p:
+            self.react(None if p["my_reaction"] else "like")
+
+    def on_react_combo(self, combo):
+        key = combo.get_active_id()
+        if not key:
+            return
+        combo.set_active_id("")
+        self.react(None if key == "none" else key)
+
+    def on_comments(self):
+        p = self.chosen()
+        if p:
+            CommentsDialog(self.win, p["id"]).run_dialog()
+            self.refresh(announce=False)
+
+    def on_report(self):
+        p = self.chosen()
+        if p:
+            self.win.report("post", p["id"])
+
+    def on_delete(self):
+        p = self.chosen()
+        if not p:
+            return
+        if not p["can_delete"]:
+            self.win.status("Only the person who wrote it can delete it.")
+            return
+        if not sc.ask(self.win, "Delete this post?", p["text"][:200]):
+            return
+
+        def done(_out, err):
+            self.win.status(str(err) if err else "Post deleted.")
+            self.refresh(announce=False)
+        self.win.client.run("DELETE", f"posts/{p['id']}", None, done)
+
+
+class CommentsDialog(Gtk.Dialog):
+    def __init__(self, win, post_id):
+        super().__init__(title="Comments", transient_for=win, modal=True)
+        self.win = win
+        self.post_id = post_id
+        self.set_default_size(560, 500)
+        self.add_button("_Close", Gtk.ResponseType.CLOSE)
+        area = self.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        self.post_label = Gtk.Label(xalign=0, selectable=True)
+        self.post_label.set_line_wrap(True)
+        area.pack_start(self.post_label, False, False, 0)
+        lab = Gtk.Label(label="Co_mments", use_underline=True, xalign=0)
+        self.list, scroll = sc.make_list("Comments", "No comments yet.")
+        lab.set_mnemonic_widget(self.list)
+        area.pack_start(lab, False, False, 0)
+        area.pack_start(scroll, True, True, 0)
+        row = Gtk.Box(spacing=6)
+        row.pack_start(sc.mnemonic_button("_Delete comment", self.on_delete),
+                       False, False, 0)
+        row.pack_start(sc.mnemonic_button("Rep_ort comment", self.on_report),
+                       False, False, 0)
+        area.pack_start(row, False, False, 0)
+        self.entry = sc.labelled(area, "_Write a comment, then press Enter",
+                                 Gtk.Entry(max_length=2000))
+        self.entry.connect("activate", lambda *_: self.on_send())
+        self.load()
+
+    def load(self, focus_entry=False):
+        def done(out, err):
+            if err:
+                self.post_label.set_text(str(err))
+                return
+            self.post_label.set_text(post_text(out))
+            sc.fill(self.list, [(f"{c['author']['name']}: "
+                                 f"{sc.sentence(c['text'])} "
+                                 f"{sc.ago(c['created'])}", c)
+                                for c in out["comments"]])
+            (self.entry if focus_entry or not out["comments"]
+             else self.list.get_row_at_index(0) or self.entry).grab_focus()
+        self.win.client.run("GET", f"posts/{self.post_id}", None, done)
+
+    def on_send(self):
+        text = self.entry.get_text().strip()
+        if not text:
+            return
+
+        def done(_out, err):
+            if err:
+                sc.say(str(err), "important")
+                return
+            self.entry.set_text("")
+            sc.say("Comment added.")
+            self.load(focus_entry=True)
+        self.win.client.run("POST", f"posts/{self.post_id}/comments",
+                            {"text": text}, done)
+
+    def on_delete(self):
+        c = sc.selected(self.list)
+        if not c:
+            return
+        if not c["can_delete"]:
+            sc.say("You cannot delete this comment.")
+            return
+        if sc.ask(self, "Delete this comment?", c["text"][:200]):
+            self.win.client.run("DELETE", f"comments/{c['id']}", None,
+                                lambda o, e: self.load())
+
+    def on_report(self):
+        c = sc.selected(self.list)
+        if c:
+            self.win.report("comment", c["id"], parent=self)
+
+    def run_dialog(self):
+        self.show_all()
+        self.run()
+        self.destroy()
+
+
+class MainWindow(Gtk.Window):
+    def __init__(self, client):
+        super().__init__(title=APP)
+        self.client = client
+        self.set_default_size(760, 680)
+        self.connect("destroy", self.on_destroy)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_border_width(8)
+        self.add(outer)
+        self.who = Gtk.Label(xalign=0)
+        outer.pack_start(self.who, False, False, 0)
+        self.book = Gtk.Notebook()
+        outer.pack_start(self.book, True, True, 0)
+        self.status_label = Gtk.Label(xalign=0, selectable=True)
+        self.status_label.set_line_wrap(True)
+        outer.pack_start(self.status_label, False, False, 0)
+
+        self.feed = PostsPanel(self, "feed", "_What would you like to share?",
+                               empty="Nothing here yet. Add friends or join a "
+                                     "group, and their posts show up here.")
+        self.add_tab(self.feed, "_News feed", self.feed.refresh)
+        self.add_tab(self.build_friends(), "_Friends", self.load_friends)
+        self.add_tab(self.build_groups(), "_Groups", self.load_groups)
+        self.add_tab(self.build_notes(), "No_tifications", self.load_notes)
+        self.add_tab(self.build_profile(), "My _profile", self.load_profile)
+        self.book.connect("switch-page", self.on_tab)
+
+        self.live = sc.Live(client, self.on_news)
+        self.live.start()
+        self.show_all()
+        self.feed.refresh(announce=False)
+        self.load_counts()
+
+    def add_tab(self, page, title, loader):
+        page.set_border_width(8)
+        label = Gtk.Label(label=title, use_underline=True)
+        page.loader = loader
+        page.tab_label = label
+        page.tab_title = title
+        self.book.append_page(page, label)
+
+    def on_tab(self, _book, page, _num):
+        page.loader()
+
+    def status(self, text, speak=True):
+        self.status_label.set_text(text)
+        if speak:
+            sc.say(text, "important")
+
+    def on_destroy(self, *_):
+        self.live.stopped = True
+        Gtk.main_quit()
+
+    def on_news(self, messages, notes):
+        mine = self.client.username
+        for n in notes:
+            sc.play("notification")
+            sc.say(n["text"])
+        if any(m["author"]["username"] != mine for m in messages) and \
+                not sc.messages_running():
+            sc.play("message")
+            m = [m for m in messages if m["author"]["username"] != mine][-1]
+            sc.say(f"New message from {m['author']['name']}. Open Sona "
+                   "Messages to read it.")
+        if notes:
+            self.load_counts()
+            page = self.book.get_nth_page(self.book.get_current_page())
+            if page is self.notes_page:
+                self.load_notes()
+
+    def load_counts(self):
+        def done(out, err):
+            if err:
+                return
+            n = sum(1 for x in out["notifications"] if not x["read"])
+            self.notes_page.tab_label.set_text_with_mnemonic(
+                "No_tifications" + (f" ({n} new)" if n else ""))
+        self.client.run("GET", "notifications", None, done)
+
+        def friends(out, err):
+            if err:
+                return
+            n = len(out["incoming"])
+            self.friends_page.tab_label.set_text_with_mnemonic(
+                "_Friends" + (f" ({n} requests)" if n else ""))
+        self.client.run("GET", "friends", None, friends)
+
+    def report(self, kind, item_id=None, username=None, parent=None):
+        reason = sc.ask_text(parent or self, "Report",
+                             "_Why are you reporting this? The "
+                             "administrator will read it.")
+        if not reason:
+            return
+        self.client.run("POST", "report", {"kind": kind, "id": item_id,
+                                           "username": username,
+                                           "reason": reason},
+                        lambda o, e: self.status(str(e) if e else
+                                                 "Thank you. The report was "
+                                                 "sent."))
+
+    # ----- friends -----
+    def build_friends(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.friends_page = box
+        row = Gtk.Box(spacing=6)
+        self.search = Gtk.SearchEntry()
+        self.search.get_accessible().set_name("Find people by name or user "
+                                              "name")
+        lab = Gtk.Label(label="Find _people:", use_underline=True)
+        lab.set_mnemonic_widget(self.search)
+        self.search.connect("activate", lambda *_: self.on_search())
+        row.pack_start(lab, False, False, 0)
+        row.pack_start(self.search, True, True, 0)
+        row.pack_start(sc.mnemonic_button("_Search", self.on_search), False,
+                       False, 0)
+        box.pack_start(row, False, False, 0)
+        lab = Gtk.Label(label="P_eople", use_underline=True, xalign=0)
+        self.people, scroll = sc.make_list(
+            "People", "No friends yet. Find people above.")
+        lab.set_mnemonic_widget(self.people)
+        self.people.connect("row-activated", lambda *_: self.on_profile())
+        box.pack_start(lab, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        buttons = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                              max_children_per_line=6)
+        for w in (sc.mnemonic_button("_Add friend or accept", self.on_add),
+                  sc.mnemonic_button("_Decline, cancel or unfriend",
+                                     self.on_remove),
+                  sc.mnemonic_button("Send a _message", self.on_message),
+                  sc.mnemonic_button("_View profile", self.on_profile),
+                  sc.mnemonic_button("_Block or unblock", self.on_block),
+                  sc.mnemonic_button("Show my _friends", self.load_friends)):
+            buttons.add(w)
+        box.pack_start(buttons, False, False, 0)
+        return box
+
+    def person_rows(self, people):
+        words = {"friends": "friend", "request received":
+                 "sent you a friend request", "request sent":
+                 "you sent a friend request", "none": "not friends",
+                 "blocked": "blocked", "you": "you"}
+        return [(f"{p['name']} ({p['username']}), {words[p['relation']]}",
+                 dict(p, _key=p["username"])) for p in people]
+
+    def load_friends(self):
+        keep = (sc.selected(self.people) or {}).get("username")
+
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            people = ([dict(p, relation="request received")
+                       for p in out["incoming"]]
+                      + [dict(p, relation="friends") for p in out["friends"]]
+                      + [dict(p, relation="request sent")
+                         for p in out["outgoing"]])
+            sc.fill(self.people, self.person_rows(people), keep)
+            self.status(f"{len(out['friends'])} friends, "
+                        f"{len(out['incoming'])} friend requests.",
+                        speak=False)
+        self.client.run("GET", "friends", None, done)
+
+    def on_search(self):
+        q = self.search.get_text().strip()
+        if not q:
+            self.load_friends()
+            return
+
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            sc.fill(self.people, self.person_rows(out["users"]))
+            n = len(out["users"])
+            self.status(f"{n} found." if n else "Nobody found.")
+            if n:
+                self.people.get_row_at_index(0).grab_focus()
+        self.client.run("GET", "users?q=" + sc.quote(q), None, done)
+
+    def chosen_person(self):
+        p = sc.selected(self.people)
+        if not p:
+            self.status("Choose a person in the list first.")
+        return p
+
+    def friend_action(self, path, words):
+        def done(_out, err):
+            self.status(str(err) if err else words)
+            if self.search.get_text().strip():
+                self.on_search()
+            else:
+                self.load_friends()
+            self.load_counts()
+        self.client.run("POST", path, None, done)
+
+    def on_add(self):
+        p = self.chosen_person()
+        if not p:
+            return
+        if p["relation"] == "request received":
+            self.friend_action(f"friends/{p['username']}/accept",
+                               f"You and {p['name']} are now friends.")
+        elif p["relation"] == "none":
+            self.friend_action(f"friends/{p['username']}/request",
+                               f"Friend request sent to {p['name']}.")
+        else:
+            self.status(f"{p['name']}: already {p['relation']}.")
+
+    def on_remove(self):
+        p = self.chosen_person()
+        if not p or p["relation"] in ("none", "you", "blocked"):
+            return
+        if p["relation"] == "friends" and not sc.ask(
+                self, f"Unfriend {p['name']}?"):
+            return
+        self.friend_action(f"friends/{p['username']}/remove", "Done.")
+
+    def on_message(self):
+        p = self.chosen_person()
+        if p:
+            sc.open_messages(p["username"])
+            self.status(f"Opening Sona Messages for {p['name']}.")
+
+    def on_block(self):
+        p = self.chosen_person()
+        if not p or p["relation"] == "you":
+            return
+        if p["relation"] == "blocked":
+            self.client.run("DELETE", f"block/{p['username']}", None,
+                            lambda o, e: (self.status(str(e) if e else
+                                                      "Unblocked."),
+                                          self.load_friends()))
+            return
+        if sc.ask(self, f"Block {p['name']}?", "You will not see each "
+                  "other's posts or messages, and you stop being friends."):
+            self.client.run("POST", f"block/{p['username']}", None,
+                            lambda o, e: (self.status(str(e) if e else
+                                                      "Blocked."),
+                                          self.load_friends()))
+
+    def on_profile(self):
+        p = self.chosen_person()
+        if p:
+            ProfileDialog(self, p["username"]).run_dialog()
+
+    # ----- groups -----
+    def build_groups(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lab = Gtk.Label(label="_Groups", use_underline=True, xalign=0)
+        self.groups, scroll = sc.make_list("Groups", "No groups yet. Start "
+                                                     "the first one.")
+        lab.set_mnemonic_widget(self.groups)
+        self.groups.connect("row-activated", lambda *_: self.on_open_group())
+        box.pack_start(lab, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        row = Gtk.Box(spacing=6)
+        for w in (sc.mnemonic_button("_Open group", self.on_open_group),
+                  sc.mnemonic_button("_Join or leave", self.on_join),
+                  sc.mnemonic_button("_Start a group", self.on_new_group)):
+            row.pack_start(w, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        return box
+
+    def load_groups(self):
+        keep = (sc.selected(self.groups) or {}).get("id")
+
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            sc.fill(self.groups, [(
+                f"{g['name']}, {g['members']} member"
+                f"{'s' if g['members'] != 1 else ''}"
+                f"{', you are a member' if g['joined'] else ''}"
+                f"{'. ' + g['about'] if g['about'] else ''}",
+                dict(g, _key=g["id"])) for g in out["groups"]], keep)
+        self.client.run("GET", "groups", None, done)
+
+    def on_join(self):
+        g = sc.selected(self.groups)
+        if not g:
+            return
+        action = "leave" if g["joined"] else "join"
+        self.client.run("POST", f"groups/{g['id']}/{action}", None,
+                        lambda o, e: (self.status(str(e) if e else
+                                                  f"You {'left' if g['joined'] else 'joined'} {g['name']}."),
+                                      self.load_groups()))
+
+    def on_open_group(self):
+        g = sc.selected(self.groups)
+        if not g:
+            return
+        if not g["joined"]:
+            self.status("Join the group first to see its posts.")
+            return
+        d = Gtk.Dialog(title=g["name"], transient_for=self, modal=True)
+        d.set_default_size(700, 600)
+        d.add_button("_Close", Gtk.ResponseType.CLOSE)
+        panel = PostsPanel(self, f"groups/{g['id']}", "_Post in this group",
+                           group=g["id"], empty="No posts yet. Be the first.")
+        panel.set_border_width(8)
+        d.get_content_area().pack_start(panel, True, True, 0)
+        d.show_all()
+        panel.refresh(announce=False)
+        d.run()
+        d.destroy()
+
+    def on_new_group(self):
+        name = sc.ask_text(self, "Start a group", "Group _name")
+        if not name:
+            return
+        about = sc.ask_text(self, "Start a group", "_What is it about? "
+                            "(optional)", multiline=True) or ""
+        self.client.run("POST", "groups", {"name": name, "about": about},
+                        lambda o, e: (self.status(str(e) if e else
+                                                  f"Group {name} started."),
+                                      self.load_groups()))
+
+    # ----- notifications -----
+    def build_notes(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.notes_page = box
+        lab = Gtk.Label(label="No_tifications", use_underline=True, xalign=0)
+        self.notes, scroll = sc.make_list("Notifications",
+                                          "No notifications yet.")
+        lab.set_mnemonic_widget(self.notes)
+        self.notes.connect("row-activated", lambda *_: self.on_open_note())
+        box.pack_start(lab, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        box.pack_start(sc.mnemonic_button("_Open", self.on_open_note), False,
+                       False, 0)
+        return box
+
+    def load_notes(self):
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            sc.fill(self.notes, [(f"{n['text']} {sc.ago(n['created'])}"
+                                  f"{'' if n['read'] else ', new'}", n)
+                                 for n in out["notifications"]])
+            self.client.run("POST", "notifications/read", None,
+                            lambda o, e: self.load_counts())
+        self.client.run("GET", "notifications", None, done)
+
+    def on_open_note(self):
+        n = sc.selected(self.notes)
+        if not n:
+            return
+        link = n["link"]
+        if link.startswith("#/post/"):
+            CommentsDialog(self, int(link.split("/")[2])).run_dialog()
+        elif link.startswith("#/profile/"):
+            ProfileDialog(self, link.split("/")[2]).run_dialog()
+        elif link == "#/admin":
+            self.status("Open Sona Social in a web browser to handle reports.")
+
+    # ----- profile and settings -----
+    def build_profile(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.p_name = sc.labelled(box, "_Name", Gtk.Entry(max_length=60))
+        self.p_town = sc.labelled(box, "_Where you live (optional)",
+                                  Gtk.Entry(max_length=60))
+        self.p_bio = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.p_bio.set_size_request(-1, 80)
+        self.p_bio.set_accepts_tab(False)
+        self.p_bio.get_accessible().set_name("About you")
+        sc.labelled(box, "_About you (optional)", self.p_bio)
+        box.pack_start(sc.mnemonic_button("_Save my profile",
+                                          self.on_save_profile), False,
+                       False, 0)
+        box.pack_start(sc.mnemonic_button("See my _posts", lambda:
+                                          ProfileDialog(self,
+                                                        self.client.username)
+                                          .run_dialog()), False, False, 0)
+        self.speak_check = Gtk.CheckButton.new_with_mnemonic(
+            "Spea_k new messages and notifications")
+        self.sound_check = Gtk.CheckButton.new_with_mnemonic(
+            "Play so_unds for new messages and notifications")
+        self.speak_check.set_active(self.client.settings.get("speak", True))
+        self.sound_check.set_active(self.client.settings.get("sounds", True))
+        self.speak_check.connect("toggled", self.on_checks)
+        self.sound_check.connect("toggled", self.on_checks)
+        box.pack_start(self.speak_check, False, False, 0)
+        box.pack_start(self.sound_check, False, False, 0)
+        self.server_label = Gtk.Label(xalign=0, selectable=True)
+        self.server_label.set_line_wrap(True)
+        box.pack_start(self.server_label, False, False, 0)
+        box.pack_start(sc.mnemonic_button("Open Sona _Messages",
+                                          sc.open_messages), False, False, 0)
+        box.pack_start(sc.mnemonic_button("Sign _out", self.on_sign_out),
+                       False, False, 0)
+        return box
+
+    def load_profile(self):
+        self.server_label.set_text(f"Signed in as {self.client.username} on "
+                                   f"{self.client.server}.")
+
+        def done(out, err):
+            if err:
+                self.status(str(err))
+                return
+            self.p_name.set_text(out["name"])
+            self.p_town.set_text(out["hometown"])
+            self.p_bio.get_buffer().set_text(out["bio"])
+            self.who.set_text(f"Signed in as {out['name']}.")
+        self.client.run("GET", "me", None, done)
+
+    def on_save_profile(self):
+        body = {"name": self.p_name.get_text(),
+                "hometown": self.p_town.get_text(),
+                "bio": sc.text_of(self.p_bio)}
+        self.client.run("PUT", "me", body, lambda o, e: self.status(
+            str(e) if e else "Your profile is saved."))
+
+    def on_checks(self, *_):
+        self.client.settings["speak"] = self.speak_check.get_active()
+        self.client.settings["sounds"] = self.sound_check.get_active()
+        self.client.save()
+
+    def on_sign_out(self):
+        if not sc.ask(self, "Sign out of Sona Social?",
+                      "Sona Messages is signed out too."):
+            return
+        self.client.sign_out()
+        self.destroy()
+
+
+class ProfileDialog(Gtk.Dialog):
+    def __init__(self, win, username):
+        super().__init__(title="Profile", transient_for=win, modal=True)
+        self.win = win
+        self.set_default_size(680, 600)
+        self.add_button("_Close", Gtk.ResponseType.CLOSE)
+        area = self.get_content_area()
+        area.set_border_width(8)
+        self.about = Gtk.Label(xalign=0, selectable=True)
+        self.about.set_line_wrap(True)
+        area.pack_start(self.about, False, False, 0)
+        mine = username == win.client.username
+        self.panel = PostsPanel(win, f"users/{sc.quote(username)}",
+                                "_What would you like to share?" if mine
+                                else None, empty="No posts to show.")
+        area.pack_start(self.panel, True, True, 0)
+
+        def done(out, err):
+            if err:
+                self.about.set_text(str(err))
+                return
+            u = out["user"]
+            rel = {"you": "This is you.", "friends": "You are friends.",
+                   "none": "You are not friends yet.",
+                   "request sent": "You sent a friend request.",
+                   "request received": "They sent you a friend request.",
+                   "blocked": "You blocked this person."}[u["relation"]]
+            town = f" Lives in {u['hometown']}." if u["hometown"] else ""
+            bio = f" {u['bio']}" if u["bio"] else ""
+            self.about.set_text(f"{u['name']} ({u['username']}). {u['friends']}"
+                                f" friends.{town}{bio} {rel}")
+            self.set_title(u["name"])
+            self.panel.show_posts(out["posts"])
+        win.client.run("GET", f"users/{sc.quote(username)}", None, done)
+
+    def run_dialog(self):
+        self.show_all()
+        self.run()
+        self.destroy()
+
+
+def main():
+    if "--version" in sys.argv:
+        print("Sona Social 1.0.0")
+        return
+    client = sc.Client()
+    while True:
+        if not sc.sign_in_if_needed(client, APP):
+            return
+        MainWindow(client)
+        Gtk.main()
+        if client.token:     # closed, not signed out
+            return
+
+
+if __name__ == "__main__":
+    main()

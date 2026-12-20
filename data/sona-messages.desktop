@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sona Messages
+Comment=Private and group chats with your Sona Social friends
+Exec=sona-messages
+Icon=mail-message-new
+Terminal=false
+Categories=Network;InstantMessaging;Chat;

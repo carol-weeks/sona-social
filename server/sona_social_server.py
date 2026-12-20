@@ -1,0 +1,1004 @@
+#!/usr/bin/env python3
+"""Sona Social server: the shared home of Sona Social and Sona Messages.
+
+Sona Social
+Copyright (C) 2026 Carol and Josh (jhdrummer3)
+License: GNU Affero General Public License, version 3 (AGPL-3.0).
+
+One small program with no extra libraries: Python's own web server and
+SQLite. It serves the web page (web/) and a JSON API that the web page and
+the desktop apps use. Messages and notifications arrive at once through
+"long polling" (/api/wait), so no extra connection type is needed.
+
+Run:  sona-social-server --port 8470 --data ~/.local/share/sona-social-server
+Then open http://127.0.0.1:8470/ in a browser.
+
+The first account made on a new server is its administrator, who can see
+reports and remove posts, comments and accounts.
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+VERSION = "1.0.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+WEB_DIRS = [os.path.join(HERE, "..", "web"),
+            os.path.join(HERE, "..", "..", "share", "sona-social", "web")]
+
+REACTIONS = ("like", "love", "laugh", "wow", "sad", "care")
+USERNAME = re.compile(r"[a-z0-9_.]{3,30}")
+MAX_POST = 5000
+MAX_COMMENT = 2000
+MAX_MESSAGE = 4000
+MAX_NAME = 60
+MAX_BIO = 500
+PAGE = 20
+WAIT_SECONDS = 25
+SESSION_DAYS = 90
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+  pw_hash BLOB NOT NULL, pw_salt BLOB NOT NULL, bio TEXT NOT NULL DEFAULT '',
+  hometown TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0,
+  created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS friendships (
+  requester INTEGER NOT NULL, addressee INTEGER NOT NULL,
+  status TEXT NOT NULL, created REAL NOT NULL,
+  PRIMARY KEY (requester, addressee));
+CREATE TABLE IF NOT EXISTS blocks (
+  blocker INTEGER NOT NULL, blocked INTEGER NOT NULL,
+  PRIMARY KEY (blocker, blocked));
+CREATE TABLE IF NOT EXISTS groups (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, about TEXT NOT NULL DEFAULT '',
+  owner INTEGER NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  PRIMARY KEY (group_id, user_id));
+CREATE TABLE IF NOT EXISTS posts (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, group_id INTEGER,
+  text TEXT NOT NULL, visibility TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS comments (
+  id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  text TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reactions (
+  post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  PRIMARY KEY (post_id, user_id));
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, text TEXT NOT NULL,
+  link TEXT NOT NULL DEFAULT '', is_read INTEGER NOT NULL DEFAULT 0,
+  created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+  is_group INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS conv_members (
+  conv_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conv_id, user_id));
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, conv_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  text TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY, reporter INTEGER NOT NULL, kind TEXT NOT NULL,
+  item_id INTEGER NOT NULL, reason TEXT NOT NULL, created REAL NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS posts_user ON posts(user_id, id);
+CREATE INDEX IF NOT EXISTS posts_group ON posts(group_id, id);
+CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
+CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
+CREATE INDEX IF NOT EXISTS notes_user ON notifications(user_id, id);
+"""
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def hash_password(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1,
+                          dklen=32)
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def text_field(body, key, limit, required=True):
+    value = body.get(key, "")
+    if not isinstance(value, str):
+        raise ApiError(400, f"{key} must be text.")
+    value = value.strip()
+    if required and not value:
+        raise ApiError(400, f"Please write something in {key}.")
+    if len(value) > limit:
+        raise ApiError(400, f"{key} is too long. The most is {limit} letters.")
+    return value
+
+
+class Store:
+    """The database, and the waiting room for long polling."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+        self.login_tries = {}   # address -> [times]
+
+    def q(self, sql, args=()):
+        return self.db.execute(sql, args).fetchall()
+
+    def one(self, sql, args=()):
+        return self.db.execute(sql, args).fetchone()
+
+    def run(self, sql, args=()):
+        cur = self.db.execute(sql, args)
+        return cur.lastrowid
+
+    def commit(self):
+        self.db.commit()
+        self.changed.notify_all()
+
+    # ---------- people ----------
+    def user_by_name(self, username):
+        row = self.one("SELECT * FROM users WHERE username=?",
+                       ((username or "").lower(),))
+        if not row:
+            raise ApiError(404, "There is nobody with that user name.")
+        return row
+
+    def user_by_id(self, uid):
+        return self.one("SELECT * FROM users WHERE id=?", (uid,))
+
+    def person(self, row):
+        return {"username": row["username"], "name": row["name"]}
+
+    def is_friend(self, a, b):
+        if a == b:
+            return True
+        return self.one(
+            "SELECT 1 FROM friendships WHERE status='friends' AND "
+            "((requester=? AND addressee=?) OR (requester=? AND addressee=?))",
+            (a, b, b, a)) is not None
+
+    def friend_ids(self, uid):
+        return [r[0] for r in self.q(
+            "SELECT CASE WHEN requester=? THEN addressee ELSE requester END "
+            "FROM friendships WHERE status='friends' AND (requester=? OR "
+            "addressee=?)", (uid, uid, uid))]
+
+    def blocked_between(self, a, b):
+        return self.one("SELECT 1 FROM blocks WHERE (blocker=? AND blocked=?) "
+                        "OR (blocker=? AND blocked=?)", (a, b, b, a)) is not None
+
+    def relation(self, me, other):
+        if me == other:
+            return "you"
+        if self.one("SELECT 1 FROM blocks WHERE blocker=? AND blocked=?",
+                    (me, other)):
+            return "blocked"
+        row = self.one("SELECT requester, status FROM friendships WHERE "
+                       "(requester=? AND addressee=?) OR (requester=? AND "
+                       "addressee=?)", (me, other, other, me))
+        if not row:
+            return "none"
+        if row["status"] == "friends":
+            return "friends"
+        return "request sent" if row["requester"] == me else "request received"
+
+    def notify(self, uid, text, link=""):
+        self.run("INSERT INTO notifications (user_id, text, link, created) "
+                 "VALUES (?,?,?,?)", (uid, text, link, time.time()))
+
+    # ---------- posts ----------
+    def can_see_post(self, me, post):
+        if self.blocked_between(me, post["user_id"]):
+            return False
+        if post["group_id"]:
+            return self.one("SELECT 1 FROM group_members WHERE group_id=? AND "
+                            "user_id=?", (post["group_id"], me)) is not None
+        if post["visibility"] == "public":
+            return True
+        return self.is_friend(me, post["user_id"])
+
+    def post_json(self, me, post):
+        author = self.user_by_id(post["user_id"])
+        counts = {k: 0 for k in REACTIONS}
+        for r in self.q("SELECT kind, COUNT(*) n FROM reactions WHERE "
+                        "post_id=? GROUP BY kind", (post["id"],)):
+            counts[r["kind"]] = r["n"]
+        mine = self.one("SELECT kind FROM reactions WHERE post_id=? AND "
+                        "user_id=?", (post["id"], me))
+        ncomments = self.one("SELECT COUNT(*) FROM comments WHERE post_id=?",
+                             (post["id"],))[0]
+        group = None
+        if post["group_id"]:
+            g = self.one("SELECT id, name FROM groups WHERE id=?",
+                         (post["group_id"],))
+            group = {"id": g["id"], "name": g["name"]} if g else None
+        return {"id": post["id"], "author": self.person(author),
+                "text": post["text"], "visibility": post["visibility"],
+                "group": group, "created": post["created"],
+                "reactions": counts, "my_reaction": mine["kind"] if mine else None,
+                "comment_count": ncomments,
+                "can_delete": post["user_id"] == me or self.is_admin(me)}
+
+    def is_admin(self, uid):
+        row = self.user_by_id(uid)
+        return bool(row and row["is_admin"])
+
+    def comments_json(self, me, post_id):
+        out = []
+        for c in self.q("SELECT * FROM comments WHERE post_id=? ORDER BY id",
+                        (post_id,)):
+            if self.blocked_between(me, c["user_id"]):
+                continue
+            out.append({"id": c["id"], "author": self.person(
+                self.user_by_id(c["user_id"])), "text": c["text"],
+                "created": c["created"],
+                "can_delete": c["user_id"] == me or self.is_admin(me)})
+        return out
+
+    # ---------- messages ----------
+    def member(self, conv_id, uid):
+        if not self.one("SELECT 1 FROM conv_members WHERE conv_id=? AND "
+                        "user_id=?", (conv_id, uid)):
+            raise ApiError(404, "That conversation was not found.")
+
+    def conv_json(self, me, conv):
+        members = [self.person(self.user_by_id(r["user_id"])) for r in self.q(
+            "SELECT user_id FROM conv_members WHERE conv_id=? ORDER BY user_id",
+            (conv["id"],))]
+        others = [m for m in members if m["username"] !=
+                  self.user_by_id(me)["username"]]
+        title = conv["title"] or ", ".join(m["name"] for m in others) or \
+            "Just you"
+        last = self.one("SELECT * FROM messages WHERE conv_id=? ORDER BY id "
+                        "DESC LIMIT 1", (conv["id"],))
+        read = self.one("SELECT last_read FROM conv_members WHERE conv_id=? "
+                        "AND user_id=?", (conv["id"], me))[0]
+        unread = self.one("SELECT COUNT(*) FROM messages WHERE conv_id=? AND "
+                          "id>? AND user_id<>?", (conv["id"], read, me))[0]
+        return {"id": conv["id"], "title": title,
+                "is_group": bool(conv["is_group"]), "members": members,
+                "unread": unread,
+                "last": self.message_json(last) if last else None}
+
+    def message_json(self, m):
+        return {"id": m["id"], "conversation": m["conv_id"],
+                "author": self.person(self.user_by_id(m["user_id"])),
+                "text": m["text"], "created": m["created"]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SonaSocial/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def store(self):
+        return self.server.store
+
+    def log_message(self, fmt, *args):
+        if not self.server.quiet:
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # ---------- plumbing ----------
+    def send_json(self, status, data):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.common_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def common_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' data:; "
+                         "style-src 'self'; script-src 'self'; "
+                         "media-src 'self'; frame-ancestors 'none'")
+
+    def body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 64 * 1024:
+            raise ApiError(413, "That is too much text at once.")
+        if not length:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(length))
+        except ValueError:
+            raise ApiError(400, "The request was not understood.") from None
+        if not isinstance(data, dict):
+            raise ApiError(400, "The request was not understood.")
+        return data
+
+    def me(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            raise ApiError(401, "Please sign in.")
+        row = self.store.one(
+            "SELECT user_id, created FROM sessions WHERE token_hash=?",
+            (token_hash(auth[7:].strip()),))
+        if not row or row["created"] < time.time() - SESSION_DAYS * 86400:
+            raise ApiError(401, "Please sign in again.")
+        return row["user_id"]
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_PUT(self):
+        self.route("PUT")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+    def route(self, method):
+        url = urlparse(self.path)
+        path = url.path
+        query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        try:
+            if not path.startswith("/api/"):
+                if method != "GET":
+                    raise ApiError(405, "Not allowed.")
+                self.static(path)
+                return
+            parts = [unquote(p) for p in path[5:].strip("/").split("/")]
+            if parts == ["wait"] and method == "GET":
+                self.wait(query)
+                return
+            with self.store.lock:
+                result = self.api(method, parts, query)
+            self.send_json(200, result)
+        except ApiError as e:
+            self.send_json(e.status, {"error": e.message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001 - keep serving others
+            print("error:", repr(e), file=sys.stderr)
+            try:
+                self.send_json(500, {"error": "Something went wrong on the "
+                                              "server."})
+            except OSError:
+                pass
+
+    def static(self, path):
+        if path == "/":
+            path = "/index.html"
+        for base in WEB_DIRS:
+            base = os.path.realpath(base)
+            full = os.path.realpath(os.path.join(base, path.lstrip("/")))
+            if full.startswith(base + os.sep) and os.path.isfile(full):
+                with open(full, "rb") as f:
+                    data = f.read()
+                ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype.endswith("javascript"):
+                    ctype += "; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.common_headers()
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        raise ApiError(404, "Not found.")
+
+    # ---------- long polling ----------
+    def wait(self, query):
+        """Return when there is a message or notification newer than the
+        numbers given, or after WAIT_SECONDS with nothing."""
+        with self.store.lock:
+            me = self.me()
+        try:
+            after_m = int(query.get("after_message", 0))
+            after_n = int(query.get("after_notification", 0))
+        except ValueError:
+            raise ApiError(400, "Bad numbers.") from None
+        end = time.time() + WAIT_SECONDS
+        with self.store.changed:
+            while True:
+                msgs = self.store.q(
+                    "SELECT m.* FROM messages m JOIN conv_members c ON "
+                    "c.conv_id=m.conv_id AND c.user_id=? WHERE m.id>? "
+                    "ORDER BY m.id LIMIT 50", (me, after_m))
+                notes = self.store.q(
+                    "SELECT * FROM notifications WHERE user_id=? AND id>? "
+                    "ORDER BY id LIMIT 50", (me, after_n))
+                left = end - time.time()
+                if msgs or notes or left <= 0:
+                    result = {
+                        "messages": [self.store.message_json(m) for m in msgs],
+                        "notifications": [note_json(n) for n in notes],
+                        "unread_notifications": self.store.one(
+                            "SELECT COUNT(*) FROM notifications WHERE "
+                            "user_id=? AND is_read=0", (me,))[0]}
+                    break
+                self.store.changed.wait(left)
+        self.send_json(200, result)
+
+    # ---------- the API ----------
+    def api(self, method, parts, query):
+        s = self.store
+        head = parts[0]
+
+        if head == "info" and method == "GET":
+            return {"name": "Sona Social", "version": VERSION,
+                    "reactions": list(REACTIONS),
+                    "users": s.one("SELECT COUNT(*) FROM users")[0]}
+
+        if head == "signup" and method == "POST":
+            b = self.body()
+            username = text_field(b, "username", 30).lower()
+            if not USERNAME.fullmatch(username):
+                raise ApiError(400, "A user name has 3 to 30 small letters, "
+                                    "numbers, dots or underscores.")
+            name = text_field(b, "name", MAX_NAME)
+            password = b.get("password", "")
+            if not isinstance(password, str) or len(password) < 8:
+                raise ApiError(400, "The password needs at least 8 letters.")
+            if s.one("SELECT 1 FROM users WHERE username=?", (username,)):
+                raise ApiError(409, "That user name is taken. Try another.")
+            salt = secrets.token_bytes(16)
+            first = s.one("SELECT COUNT(*) FROM users")[0] == 0
+            uid = s.run("INSERT INTO users (username, name, pw_hash, pw_salt, "
+                        "is_admin, created) VALUES (?,?,?,?,?,?)",
+                        (username, name, hash_password(password, salt), salt,
+                         1 if first else 0, time.time()))
+            return self.new_session(uid)
+
+        if head == "login" and method == "POST":
+            b = self.body()
+            self.check_login_rate()
+            row = s.one("SELECT * FROM users WHERE username=?",
+                        (str(b.get("username", "")).strip().lower(),))
+            password = str(b.get("password", ""))
+            if not row or not hmac.compare_digest(
+                    row["pw_hash"], hash_password(password, row["pw_salt"])):
+                raise ApiError(401, "The user name or password is wrong.")
+            return self.new_session(row["id"])
+
+        me = self.me()
+
+        if head == "logout" and method == "POST":
+            s.run("DELETE FROM sessions WHERE token_hash=?", (token_hash(
+                self.headers["Authorization"][7:].strip()),))
+            s.commit()
+            return {"ok": True}
+
+        if head == "me":
+            if method == "PUT":
+                b = self.body()
+                name = text_field(b, "name", MAX_NAME)
+                bio = text_field(b, "bio", MAX_BIO, required=False)
+                town = text_field(b, "hometown", MAX_NAME, required=False)
+                s.run("UPDATE users SET name=?, bio=?, hometown=? WHERE id=?",
+                      (name, bio, town, me))
+                s.commit()
+            row = s.user_by_id(me)
+            return {"username": row["username"], "name": row["name"],
+                    "bio": row["bio"], "hometown": row["hometown"],
+                    "is_admin": bool(row["is_admin"])}
+
+        if head == "users" and method == "GET" and len(parts) == 1:
+            text = query.get("q", "").strip().lower()
+            if not text:
+                return {"users": []}
+            like = "%" + text.replace("%", "").replace("_", r"\_") + "%"
+            rows = s.q("SELECT * FROM users WHERE (username LIKE ? ESCAPE '\\' "
+                       "OR lower(name) LIKE ? ESCAPE '\\') ORDER BY name "
+                       "LIMIT 30", (like, like))
+            return {"users": [dict(s.person(r), relation=s.relation(me, r["id"]))
+                              for r in rows if not s.blocked_between(me, r["id"])
+                              or s.relation(me, r["id"]) == "blocked"]}
+
+        if head == "users" and len(parts) == 2 and method == "GET":
+            row = s.user_by_name(parts[1])
+            rel = s.relation(me, row["id"])
+            if s.one("SELECT 1 FROM blocks WHERE blocker=? AND blocked=?",
+                     (row["id"], me)):
+                raise ApiError(404, "There is nobody with that user name.")
+            posts = [] if rel == "blocked" else [
+                s.post_json(me, p) for p in s.q(
+                    "SELECT * FROM posts WHERE user_id=? AND group_id IS NULL "
+                    "ORDER BY id DESC LIMIT ?", (row["id"], PAGE))
+                if s.can_see_post(me, p)]
+            return {"user": dict(s.person(row), bio=row["bio"],
+                                 hometown=row["hometown"],
+                                 friends=len(s.friend_ids(row["id"])),
+                                 relation=rel), "posts": posts}
+
+        if head == "friends":
+            if method == "GET" and len(parts) == 1:
+                rows = s.q("SELECT * FROM friendships WHERE requester=? OR "
+                           "addressee=?", (me, me))
+                out = {"friends": [], "incoming": [], "outgoing": []}
+                for r in rows:
+                    other = r["addressee"] if r["requester"] == me else r["requester"]
+                    p = s.person(s.user_by_id(other))
+                    if r["status"] == "friends":
+                        out["friends"].append(p)
+                    elif r["requester"] == me:
+                        out["outgoing"].append(p)
+                    else:
+                        out["incoming"].append(p)
+                for k in out:
+                    out[k].sort(key=lambda p: p["name"].lower())
+                return out
+            if method == "POST" and len(parts) == 3:
+                other = s.user_by_name(parts[1])
+                oid = other["id"]
+                action = parts[2]
+                rel = s.relation(me, oid)
+                mine = s.user_by_id(me)
+                if action == "request":
+                    if oid == me:
+                        raise ApiError(400, "You cannot add yourself.")
+                    if s.blocked_between(me, oid):
+                        raise ApiError(403, "You cannot add this person.")
+                    if rel == "request received":
+                        action = "accept"
+                    elif rel == "none":
+                        s.run("INSERT INTO friendships VALUES (?,?,?,?)",
+                              (me, oid, "pending", time.time()))
+                        s.notify(oid, f"{mine['name']} sent you a friend "
+                                      "request.", f"#/profile/{mine['username']}")
+                        s.commit()
+                        return {"relation": "request sent"}
+                    else:
+                        return {"relation": rel}
+                if action == "accept":
+                    if rel != "request received":
+                        raise ApiError(400, "There is no friend request to "
+                                            "accept.")
+                    s.run("UPDATE friendships SET status='friends' WHERE "
+                          "requester=? AND addressee=?", (oid, me))
+                    s.notify(oid, f"{mine['name']} accepted your friend "
+                                  "request.", f"#/profile/{mine['username']}")
+                    s.commit()
+                    return {"relation": "friends"}
+                if action == "remove":
+                    s.run("DELETE FROM friendships WHERE (requester=? AND "
+                          "addressee=?) OR (requester=? AND addressee=?)",
+                          (me, oid, oid, me))
+                    s.commit()
+                    return {"relation": "none"}
+            raise ApiError(404, "Not found.")
+
+        if head == "block" and len(parts) == 2:
+            other = s.user_by_name(parts[1])
+            if method == "POST":
+                if other["id"] == me:
+                    raise ApiError(400, "You cannot block yourself.")
+                s.run("INSERT OR IGNORE INTO blocks VALUES (?,?)",
+                      (me, other["id"]))
+                s.run("DELETE FROM friendships WHERE (requester=? AND "
+                      "addressee=?) OR (requester=? AND addressee=?)",
+                      (me, other["id"], other["id"], me))
+                s.commit()
+                return {"relation": "blocked"}
+            if method == "DELETE":
+                s.run("DELETE FROM blocks WHERE blocker=? AND blocked=?",
+                      (me, other["id"]))
+                s.commit()
+                return {"relation": "none"}
+
+        if head == "feed" and method == "GET":
+            before = int(query.get("before") or 2 ** 62)
+            ids = s.friend_ids(me) + [me]
+            marks = ",".join("?" * len(ids))
+            rows = s.q(
+                f"SELECT * FROM posts WHERE id<? AND ((group_id IS NULL AND "
+                f"user_id IN ({marks})) OR group_id IN (SELECT group_id FROM "
+                f"group_members WHERE user_id=?)) ORDER BY id DESC LIMIT ?",
+                (before, *ids, me, PAGE))
+            return {"posts": [s.post_json(me, p) for p in rows
+                              if s.can_see_post(me, p)]}
+
+        if head == "posts":
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                text = text_field(b, "text", MAX_POST)
+                vis = b.get("visibility", "friends")
+                if vis not in ("friends", "public"):
+                    raise ApiError(400, "Visibility is friends or public.")
+                gid = b.get("group")
+                if gid is not None:
+                    if not isinstance(gid, int):
+                        raise ApiError(400, "Which group?")
+                    if not s.one("SELECT 1 FROM group_members WHERE group_id=? "
+                                 "AND user_id=?", (gid, me)):
+                        raise ApiError(403, "Join the group to post in it.")
+                    vis = "group"
+                pid = s.run("INSERT INTO posts (user_id, group_id, text, "
+                            "visibility, created) VALUES (?,?,?,?,?)",
+                            (me, gid, text, vis, time.time()))
+                s.commit()
+                return s.post_json(me, s.one("SELECT * FROM posts WHERE id=?",
+                                             (pid,)))
+            if len(parts) >= 2:
+                post = s.one("SELECT * FROM posts WHERE id=?", (parts[1],))
+                if not post or not s.can_see_post(me, post):
+                    raise ApiError(404, "That post was not found.")
+                pid = post["id"]
+                if len(parts) == 2 and method == "GET":
+                    return dict(s.post_json(me, post),
+                                comments=s.comments_json(me, pid))
+                if len(parts) == 2 and method == "DELETE":
+                    if post["user_id"] != me and not s.is_admin(me):
+                        raise ApiError(403, "Only the author can delete it.")
+                    for sql in ("DELETE FROM comments WHERE post_id=?",
+                                "DELETE FROM reactions WHERE post_id=?",
+                                "DELETE FROM posts WHERE id=?"):
+                        s.run(sql, (pid,))
+                    s.commit()
+                    return {"ok": True}
+                if parts[2:] == ["react"] and method == "POST":
+                    kind = self.body().get("kind")
+                    if kind is None:
+                        s.run("DELETE FROM reactions WHERE post_id=? AND "
+                              "user_id=?", (pid, me))
+                    elif kind in REACTIONS:
+                        new = not s.one("SELECT 1 FROM reactions WHERE "
+                                        "post_id=? AND user_id=?", (pid, me))
+                        s.run("INSERT OR REPLACE INTO reactions VALUES (?,?,?)",
+                              (pid, me, kind))
+                        if new and post["user_id"] != me:
+                            s.notify(post["user_id"],
+                                     f"{s.user_by_id(me)['name']} reacted "
+                                     f"with {kind} to your post.",
+                                     f"#/post/{pid}")
+                    else:
+                        raise ApiError(400, "Unknown reaction.")
+                    s.commit()
+                    return s.post_json(me, post)
+                if parts[2:] == ["comments"] and method == "POST":
+                    text = text_field(self.body(), "text", MAX_COMMENT)
+                    s.run("INSERT INTO comments (post_id, user_id, text, "
+                          "created) VALUES (?,?,?,?)",
+                          (pid, me, text, time.time()))
+                    name = s.user_by_id(me)["name"]
+                    told = {me}
+                    if post["user_id"] not in told:
+                        s.notify(post["user_id"], f"{name} commented on your "
+                                 "post.", f"#/post/{pid}")
+                        told.add(post["user_id"])
+                    for r in s.q("SELECT DISTINCT user_id FROM comments WHERE "
+                                 "post_id=?", (pid,)):
+                        if r[0] not in told:
+                            s.notify(r[0], f"{name} also commented on a post "
+                                     "you commented on.", f"#/post/{pid}")
+                            told.add(r[0])
+                    s.commit()
+                    return dict(s.post_json(me, post),
+                                comments=s.comments_json(me, pid))
+            raise ApiError(404, "Not found.")
+
+        if head == "comments" and len(parts) == 2 and method == "DELETE":
+            c = s.one("SELECT * FROM comments WHERE id=?", (parts[1],))
+            if not c:
+                raise ApiError(404, "That comment was not found.")
+            post = s.one("SELECT * FROM posts WHERE id=?", (c["post_id"],))
+            if c["user_id"] != me and post["user_id"] != me and \
+                    not s.is_admin(me):
+                raise ApiError(403, "You cannot delete this comment.")
+            s.run("DELETE FROM comments WHERE id=?", (c["id"],))
+            s.commit()
+            return {"ok": True}
+
+        if head == "groups":
+            if method == "GET" and len(parts) == 1:
+                rows = s.q("SELECT g.*, (SELECT COUNT(*) FROM group_members m "
+                           "WHERE m.group_id=g.id) members, EXISTS(SELECT 1 "
+                           "FROM group_members m WHERE m.group_id=g.id AND "
+                           "m.user_id=?) joined FROM groups g ORDER BY "
+                           "joined DESC, lower(name)", (me,))
+                return {"groups": [group_json(r) for r in rows]}
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                name = text_field(b, "name", MAX_NAME)
+                about = text_field(b, "about", MAX_BIO, required=False)
+                gid = s.run("INSERT INTO groups (name, about, owner, created) "
+                            "VALUES (?,?,?,?)", (name, about, me, time.time()))
+                s.run("INSERT INTO group_members VALUES (?,?)", (gid, me))
+                s.commit()
+                return {"id": gid}
+            if len(parts) >= 2:
+                g = s.one("SELECT g.*, (SELECT COUNT(*) FROM group_members m "
+                          "WHERE m.group_id=g.id) members, EXISTS(SELECT 1 FROM "
+                          "group_members m WHERE m.group_id=g.id AND "
+                          "m.user_id=?) joined FROM groups g WHERE id=?",
+                          (me, parts[1]))
+                if not g:
+                    raise ApiError(404, "That group was not found.")
+                if len(parts) == 2 and method == "GET":
+                    posts = [s.post_json(me, p) for p in s.q(
+                        "SELECT * FROM posts WHERE group_id=? ORDER BY id DESC "
+                        "LIMIT ?", (g["id"], PAGE))
+                        if s.can_see_post(me, p)] if g["joined"] else []
+                    return {"group": group_json(g), "posts": posts}
+                if parts[2:] == ["join"] and method == "POST":
+                    s.run("INSERT OR IGNORE INTO group_members VALUES (?,?)",
+                          (g["id"], me))
+                    s.commit()
+                    return {"joined": True}
+                if parts[2:] == ["leave"] and method == "POST":
+                    s.run("DELETE FROM group_members WHERE group_id=? AND "
+                          "user_id=?", (g["id"], me))
+                    s.commit()
+                    return {"joined": False}
+            raise ApiError(404, "Not found.")
+
+        if head == "notifications":
+            if method == "GET":
+                rows = s.q("SELECT * FROM notifications WHERE user_id=? ORDER "
+                           "BY id DESC LIMIT 50", (me,))
+                return {"notifications": [note_json(n) for n in rows]}
+            if method == "POST" and parts[1:] == ["read"]:
+                s.run("UPDATE notifications SET is_read=1 WHERE user_id=?",
+                      (me,))
+                s.commit()
+                return {"ok": True}
+
+        if head == "conversations":
+            if method == "GET" and len(parts) == 1:
+                rows = s.q("SELECT c.* FROM conversations c JOIN conv_members m "
+                           "ON m.conv_id=c.id AND m.user_id=? ORDER BY "
+                           "COALESCE((SELECT MAX(id) FROM messages WHERE "
+                           "conv_id=c.id), 0) DESC, c.id DESC", (me,))
+                return {"conversations": [s.conv_json(me, c) for c in rows]}
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                names = b.get("usernames")
+                if not isinstance(names, list) or not names or len(names) > 50:
+                    raise ApiError(400, "Choose who to talk with.")
+                ids = set()
+                for n in names:
+                    u = s.user_by_name(str(n))
+                    if u["id"] == me:
+                        continue
+                    if s.blocked_between(me, u["id"]):
+                        raise ApiError(403, f"You cannot message {u['name']}.")
+                    ids.add(u["id"])
+                if not ids:
+                    raise ApiError(400, "Choose someone other than yourself.")
+                title = text_field(b, "title", MAX_NAME, required=False)
+                if len(ids) == 1 and not title:
+                    other = next(iter(ids))
+                    row = s.one(
+                        "SELECT c.id FROM conversations c WHERE c.is_group=0 "
+                        "AND EXISTS(SELECT 1 FROM conv_members WHERE conv_id="
+                        "c.id AND user_id=?) AND EXISTS(SELECT 1 FROM "
+                        "conv_members WHERE conv_id=c.id AND user_id=?)",
+                        (me, other))
+                    if row:
+                        return s.conv_json(me, s.one(
+                            "SELECT * FROM conversations WHERE id=?", (row[0],)))
+                group = len(ids) > 1 or bool(title)
+                cid = s.run("INSERT INTO conversations (title, is_group, "
+                            "created) VALUES (?,?,?)",
+                            (title, 1 if group else 0, time.time()))
+                for uid in ids | {me}:
+                    s.run("INSERT INTO conv_members (conv_id, user_id) VALUES "
+                          "(?,?)", (cid, uid))
+                s.commit()
+                return s.conv_json(me, s.one("SELECT * FROM conversations "
+                                             "WHERE id=?", (cid,)))
+            if len(parts) >= 2:
+                try:
+                    cid = int(parts[1])
+                except ValueError:
+                    raise ApiError(404, "Not found.") from None
+                s.member(cid, me)
+                conv = s.one("SELECT * FROM conversations WHERE id=?", (cid,))
+                if parts[2:] == ["messages"] and method == "GET":
+                    after = int(query.get("after") or 0)
+                    before = int(query.get("before") or 2 ** 62)
+                    rows = s.q("SELECT * FROM (SELECT * FROM messages WHERE "
+                               "conv_id=? AND id>? AND id<? ORDER BY id DESC "
+                               "LIMIT 100) ORDER BY id", (cid, after, before))
+                    return {"conversation": s.conv_json(me, conv),
+                            "messages": [s.message_json(m) for m in rows]}
+                if parts[2:] == ["messages"] and method == "POST":
+                    text = text_field(self.body(), "text", MAX_MESSAGE)
+                    if not conv["is_group"]:
+                        for r in s.q("SELECT user_id FROM conv_members WHERE "
+                                     "conv_id=? AND user_id<>?", (cid, me)):
+                            if s.blocked_between(me, r[0]):
+                                raise ApiError(403, "You cannot message this "
+                                                    "person.")
+                    mid = s.run("INSERT INTO messages (conv_id, user_id, text, "
+                                "created) VALUES (?,?,?,?)",
+                                (cid, me, text, time.time()))
+                    s.run("UPDATE conv_members SET last_read=? WHERE conv_id=? "
+                          "AND user_id=?", (mid, cid, me))
+                    s.commit()
+                    return s.message_json(s.one("SELECT * FROM messages WHERE "
+                                                "id=?", (mid,)))
+                if parts[2:] == ["read"] and method == "POST":
+                    last = s.one("SELECT MAX(id) FROM messages WHERE conv_id=?",
+                                 (cid,))[0] or 0
+                    s.run("UPDATE conv_members SET last_read=? WHERE conv_id=? "
+                          "AND user_id=?", (last, cid, me))
+                    s.commit()
+                    return {"ok": True}
+                if parts[2:] == ["leave"] and method == "POST":
+                    s.run("DELETE FROM conv_members WHERE conv_id=? AND "
+                          "user_id=?", (cid, me))
+                    s.commit()
+                    return {"ok": True}
+            raise ApiError(404, "Not found.")
+
+        if head == "report" and method == "POST":
+            b = self.body()
+            kind = b.get("kind")
+            if kind not in ("post", "comment", "message", "user"):
+                raise ApiError(400, "Report a post, comment, message or user.")
+            reason = text_field(b, "reason", MAX_BIO)
+            item = b.get("id")
+            if kind == "user":
+                item = s.user_by_name(str(b.get("username", "")))["id"]
+            elif not isinstance(item, int):
+                raise ApiError(400, "Which one?")
+            s.run("INSERT INTO reports (reporter, kind, item_id, reason, "
+                  "created) VALUES (?,?,?,?,?)",
+                  (me, kind, item, reason, time.time()))
+            for a in s.q("SELECT id FROM users WHERE is_admin=1"):
+                s.notify(a[0], f"New report about a {kind}.", "#/admin")
+            s.commit()
+            return {"ok": True}
+
+        if head == "admin":
+            if not s.is_admin(me):
+                raise ApiError(403, "Only the administrator can do this.")
+            if parts[1:] == ["reports"] and method == "GET":
+                out = []
+                for r in s.q("SELECT * FROM reports WHERE done=0 ORDER BY id"):
+                    out.append({"id": r["id"], "kind": r["kind"],
+                                "item": r["item_id"], "reason": r["reason"],
+                                "text": report_text(s, r),
+                                "reporter": s.person(s.user_by_id(r["reporter"]))})
+                return {"reports": out}
+            if len(parts) == 3 and parts[1] == "reports" and method == "POST":
+                s.run("UPDATE reports SET done=1 WHERE id=?", (parts[2],))
+                s.commit()
+                return {"ok": True}
+            if len(parts) == 3 and parts[1] == "messages" and method == "DELETE":
+                s.run("DELETE FROM messages WHERE id=?", (parts[2],))
+                s.commit()
+                return {"ok": True}
+            if len(parts) == 3 and parts[1] == "users" and method == "DELETE":
+                u = s.user_by_name(parts[2])
+                if u["id"] == me:
+                    raise ApiError(400, "You cannot remove yourself.")
+                remove_user(s, u["id"])
+                s.commit()
+                return {"ok": True}
+            raise ApiError(404, "Not found.")
+
+        raise ApiError(404, "Not found.")
+
+    def new_session(self, uid):
+        token = secrets.token_urlsafe(32)
+        self.store.run("INSERT INTO sessions VALUES (?,?,?)",
+                       (token_hash(token), uid, time.time()))
+        self.store.commit()
+        row = self.store.user_by_id(uid)
+        return {"token": token, "username": row["username"],
+                "name": row["name"], "is_admin": bool(row["is_admin"])}
+
+    def check_login_rate(self):
+        """At most 10 sign-in tries a minute from one address."""
+        addr = self.client_address[0]
+        if self.server.behind_proxy and self.headers.get("X-Forwarded-For"):
+            # The proxy adds the real address last; earlier ones can be
+            # made up by the person asking.
+            addr = self.headers["X-Forwarded-For"].split(",")[-1].strip()
+        now = time.time()
+        tries = [t for t in self.store.login_tries.get(addr, []) if t > now - 60]
+        if len(tries) >= 10:
+            raise ApiError(429, "Too many tries. Wait a minute, then try again.")
+        tries.append(now)
+        self.store.login_tries[addr] = tries
+
+
+def note_json(n):
+    return {"id": n["id"], "text": n["text"], "link": n["link"],
+            "read": bool(n["is_read"]), "created": n["created"]}
+
+
+def group_json(g):
+    return {"id": g["id"], "name": g["name"], "about": g["about"],
+            "members": g["members"], "joined": bool(g["joined"])}
+
+
+def report_text(s, r):
+    table = {"post": "posts", "comment": "comments", "message": "messages"}
+    if r["kind"] == "user":
+        u = s.user_by_id(r["item_id"])
+        return f"User {u['name']} ({u['username']})" if u else "(removed)"
+    row = s.one(f"SELECT text FROM {table[r['kind']]} WHERE id=?",
+                (r["item_id"],))
+    return row["text"] if row else "(already removed)"
+
+
+def remove_user(s, uid):
+    for sql in (
+            "DELETE FROM reactions WHERE post_id IN (SELECT id FROM posts "
+            "WHERE user_id=?)",
+            "DELETE FROM comments WHERE post_id IN (SELECT id FROM posts "
+            "WHERE user_id=?)",
+            "DELETE FROM posts WHERE user_id=?",
+            "DELETE FROM comments WHERE user_id=?",
+            "DELETE FROM reactions WHERE user_id=?",
+            "DELETE FROM messages WHERE user_id=?",
+            "DELETE FROM conv_members WHERE user_id=?",
+            "DELETE FROM group_members WHERE user_id=?",
+            "DELETE FROM friendships WHERE requester=? OR addressee=?",
+            "DELETE FROM blocks WHERE blocker=? OR blocked=?",
+            "DELETE FROM notifications WHERE user_id=?",
+            "DELETE FROM sessions WHERE user_id=?",
+            "DELETE FROM users WHERE id=?"):
+        s.run(sql, (uid,) * sql.count("?"))
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, addr, store, quiet=False, behind_proxy=False):
+        super().__init__(addr, Handler)
+        self.store = store
+        self.quiet = quiet
+        self.behind_proxy = behind_proxy
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Sona Social server")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="address to listen on (default 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8470)
+    p.add_argument("--data", default=os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+        "sona-social-server"), help="folder for the database")
+    p.add_argument("--behind-proxy", action="store_true",
+                   help="trust X-Forwarded-For (when behind nginx)")
+    p.add_argument("--quiet", action="store_true")
+    args = p.parse_args(argv)
+    os.makedirs(args.data, mode=0o700, exist_ok=True)
+    store = Store(os.path.join(args.data, "sona-social.db"))
+    httpd = Server((args.host, args.port), store, args.quiet, args.behind_proxy)
+    print(f"Sona Social server {VERSION} on http://{args.host}:{args.port}/",
+          file=sys.stderr, flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
