@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Always Talking With Sona: server address</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>body{font:18px sans-serif;max-width:46em;margin:2em auto;padding:0 1em}input{font:inherit;width:100%;padding:.3em}button{font:inherit;padding:.4em 1em;margin-top:.8em}</style></head>
+<body>
+<main>
+<h1>Always Talking With Sona</h1>
+<p id="problem" role="alert"></p>
+<p>The social network and messages for Sona, made for screen readers first. Type the address of a Sona Social
+server, then choose Connect. Sona's own server is planned at https://social.sonalinux.com, but it is not
+running yet. Until it is, use the address of a server you or a friend runs, like http://192.168.1.20:8470.</p>
+<form id="f">
+<label for="addr">Server address</label>
+<input id="addr" type="url" placeholder="http://192.168.1.20:8470" autofocus>
+<button type="submit">Connect</button>
+</form>
+<p>Later, File, Change the server address brings you back here.</p>
+</main>
+<script>
+const q = new URLSearchParams(location.search);
+document.getElementById("problem").textContent = q.get("problem") || "";
+document.getElementById("addr").value = window.SonaSocialApp ? window.SonaSocialApp.savedServer() : "";
+document.getElementById("f").onsubmit = e => { e.preventDefault(); window.SonaSocialApp.connect(document.getElementById("addr").value); };
+</script>
+</body>
+</html>
